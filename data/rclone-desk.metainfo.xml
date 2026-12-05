@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>rclone-desk</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Rclone Desk</name>
+  <summary>Google Drive sync for the desktop, powered by rclone</summary>
+  <description>
+    <p>Keep folders on your computer in sync with Google Drive, with two-way sync,
+    mirrors and backups on a schedule, and open your Drive as a folder in your file manager.</p>
+  </description>
+  <launchable type="desktop-id">rclone-desk.desktop</launchable>
+  <categories><category>Network</category><category>FileTransfer</category></categories>
+  <releases><release version="1.0.0" date="2026-12-05"/></releases>
+</component>

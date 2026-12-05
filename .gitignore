@@ -1,0 +1,6 @@
+# rclone source is fetched by build-deb.sh (pinned commit + patches/)
+/upstream/
+/build/
+/dist/
+__pycache__/
+*.pyc

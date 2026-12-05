@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Rclone Desk
+GenericName=Google Drive Sync
+Comment=Sync folders with Google Drive and open your Drive as a folder
+Exec=rclone-desk
+Icon=rclone-desk
+Terminal=false
+Categories=Network;FileTransfer;Qt;KDE;
+Keywords=google;drive;gdrive;cloud;sync;backup;rclone;mount;
+StartupNotify=true
+StartupWMClass=rclone-desk
