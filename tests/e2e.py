@@ -67,6 +67,7 @@ eng.finished.connect(lambda pid, ok, msg: results.__setitem__(pid, (ok, msg)))
 eng.progress.connect(lambda pid, st: progress_seen.__setitem__(pid, st))
 rc.start()
 check(wait(lambda: rc.version, 20), f"rcd started ({rc.version})")
+call(rc, "core/log", {})   # starts rclone's in-memory log buffer, as the app does
 
 cloud = f"{T}/cloud"
 os.makedirs(cloud)
@@ -133,6 +134,74 @@ wait(lambda: p.id in results, 120)
 call(rc, "core/bwlimit", {"rate": "off"})
 check(results.get(p.id, (False,))[0] and os.path.getsize(f"{cloud}/docs/big.bin") == 64 * 2**20, "large file synced")
 check(bool(progress_seen.get(p.id, {}).get("totalBytes")), "core/stats progress reached the UI signal")
+
+# ---- patched-rclone features ------------------------------------------------
+st = {}
+last_status = {}
+_orig_status = eng._on_status
+eng._on_status = lambda pid, s: (last_status.__setitem__(pid, s), _orig_status(pid, s))
+write(f"{local}/fields.txt", "F")
+ok, msg = run(p)
+out = (last_status.get(p.id) or {}).get("output") or {}
+check(ok and "needsResync" in out and out.get("copied1to2") == 1, f"sync/bisync returns structured fields: {sorted(out)[:6]}")
+
+logres = call(rc, "core/log", {"since": 0}).get("ok", {})
+check(any("Bisync" in ln.get("text", "") for ln in logres.get("lines", [])) or logres.get("next", 0) > 0,
+      f"core/log returns live log lines (next={logres.get('next')})")
+
+# graceful stop: stop mid-transfer, next normal run must not need a resync
+with open(f"{local}/big2.bin", "wb") as f:
+    f.write(os.urandom(48 * 2**20))
+call(rc, "core/bwlimit", {"rate": "8M"})
+results.pop(p.id, None)
+eng.run(p.id)
+wait(lambda: p.id in eng.running and progress_seen.get(p.id, {}).get("bytes", 0) > 0, 30)
+time.sleep(1.5)
+eng.stop(p.id)
+check(wait(lambda: p.id in results, 120), "stopped bisync job finished")
+call(rc, "core/bwlimit", {"rate": "off"})
+out = (last_status.get(p.id) or {}).get("output") or {}
+check(not out.get("needsResync") and p.initialised, f"graceful stop leaves no resync needed ({results.get(p.id)})")
+ok, msg = run(p)
+check(ok and os.path.getsize(f"{cloud}/docs/big2.bin") == 48 * 2**20, f"next run after stop completes without resync: {msg}")
+
+# stale lock from a dead process is recovered
+import glob  # noqa: E402
+locks_dir = os.path.join(os.environ["XDG_CACHE_HOME"], "rclone", "bisync")
+results.pop(p.id, None)
+call(rc, "core/bwlimit", {"rate": "4M"})
+with open(f"{local}/big3.bin", "wb") as f:
+    f.write(os.urandom(16 * 2**20))
+eng.run(p.id)
+lck = []
+wait(lambda: bool(lck.extend(glob.glob(f"{locks_dir}/*.lck")) or lck), 20)
+saved = open(lck[0]).read() if lck else ""
+wait(lambda: p.id in results, 120)
+call(rc, "core/bwlimit", {"rate": "off"})
+if saved:
+    import json as _json  # noqa: E402
+    d = _json.loads(saved)
+    d["PID"] = str(2**22 + 12345)   # a PID that isn't running
+    with open(lck[0], "w") as f:
+        _json.dump(d, f)
+    ok, msg = run(p)
+    check(ok, f"stale lock from a dead process is recovered: {msg}")
+else:
+    check(False, "found a bisync lock file during the run")
+
+# two two-way syncs at once (bisync output capture is per job now)
+other_l = f"{T}/other"
+write(f"{other_l}/o.txt", "O")
+q = Pair(name="other", local=other_l, remote="cloud:other", mode="bisync", interval_min=0)
+store.pairs.append(q)
+results.pop(p.id, None)
+results.pop(q.id, None)
+write(f"{local}/par.txt", "P")
+eng.run(p.id)
+eng.run(q.id)
+both_running = wait(lambda: p.id in eng.running and q.id in eng.running, 10)
+wait(lambda: p.id in results and q.id in results, 120)
+check(both_running and results[p.id][0] and results[q.id][0], f"two bisyncs ran side by side: {results.get(p.id)} / {results.get(q.id)}")
 
 # ---- one-way modes ---------------------------------------------------------
 up_l = f"{T}/up"

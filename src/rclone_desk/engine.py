@@ -14,9 +14,9 @@ from .store import Pair, Store
 
 log = logging.getLogger("rclone-desk.engine")
 
-# One at a time: concurrent sync/bisync rc jobs clobber rclone's global log
-# capture stack (cmd/bisync/rc.go), so serialise all jobs.
-MAX_PARALLEL = 1
+# The bundled rclone captures bisync output per job (see patches/), so
+# jobs can safely run side by side.
+MAX_PARALLEL = 2
 
 
 @dataclass
@@ -104,6 +104,23 @@ class SyncEngine(QObject):
             else:
                 self._finish(pair, False, f"Local folder {pair.local} does not exist", record=True)
                 return
+        if pair.mode == "bisync" and not pair.initialised and not dry and not getattr(pair, "_mkdir_done", False):
+            # bisync won't start if a side's root folder is missing (e.g. a new
+            # Drive folder typed in the dialog), so create both first.
+            os.makedirs(pair.local, exist_ok=True)
+            name, _, path = self.remote_spec(pair).partition(":")
+
+            def made(_r=None):
+                pair._mkdir_done = True
+                self._launch(pair, resync, dry, force)
+
+            def failed(msg):
+                self._finish(pair, False, f"Could not create cloud folder {pair.remote}: {msg}", record=True)
+                self._next()
+
+            self.rc.call("operations/mkdir", {"fs": f"{name}:", "remote": path}, made, failed)
+            return
+        pair.__dict__.pop("_mkdir_done", None)
         method, params = self._job(pair, resync, dry, force)
         group = f"pair-{pair.id}-{int(time.time() * 1000)}"   # fresh stats per run
         params.update({"_async": True, "_group": group})
@@ -205,6 +222,10 @@ class SyncEngine(QObject):
         s = r.stats
         n, errs = s.get("transfers", 0), s.get("errors", 0)
         dels = s.get("deletes", 0)
+        out = st.get("output") if isinstance(st.get("output"), dict) else {}
+        if r.dry and "copied1to2" in out:
+            # bisync reports what it would copy each way (patched rclone)
+            n = out.get("copied1to2", 0) + out.get("copied2to1", 0)
         if st.get("success"):
             if r.dry:
                 msg = f"Preview: {n} file(s) would transfer, {dels} would be deleted"
@@ -215,7 +236,8 @@ class SyncEngine(QObject):
             self._finish(pair, True, msg, record=not r.dry, changed=n + dels)
         else:
             err = (st.get("error") or "failed").strip()
-            if "--resync" in err and pair.mode == "bisync":
+            needs = out.get("needsResync") if "needsResync" in out else "--resync" in err
+            if needs and pair.mode == "bisync":
                 pair.initialised = False
                 err += "\nUse “Repair” to run a fresh resync."
             self._finish(pair, False, err + (f" ({errs} error(s))" if errs else ""), record=not r.dry)

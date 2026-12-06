@@ -1,0 +1,1287 @@
+From 90f70de939fe034f594f1ea2879b8a4117dbfff1 Mon Sep 17 00:00:00 2001
+From: Joey Magnus <22943903+Joey-Magnus@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 06:20:09 -0500
+Subject: [PATCH] rclone-desk: Drive, bisync and rc fixes used by Rclone Desk
+
+Upstream status (rclone/rclone):
+- drive: fix changes missed after a failed change notify poll (PR #10552)
+- rc: return the progress field documented for job/status (PR #10553)
+- drive: don't retry the whole sync when the storage quota is exceeded (PR #10554)
+- drive: resume uploads from the offset the server committed (issue #10555)
+- bisync: stop sync/bisync over rc taking over the process log output (issue #10556)
+- rc: add core/log to read recent log lines (issue #10557)
+- bisync: shut down gracefully when stopped over rc (issue #10558)
+- bisync: atomic lock files, clear locks left by dead processes (issue #10559)
+- bisync: report needsResync, retryable and copy counts (issue #10560)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ backend/drive/drive.go                |  10 +-
+ backend/drive/drive_internal_test.go  |  16 ++++
+ backend/drive/retry_internal_test.go  |  19 ++++
+ backend/drive/upload.go               |  67 +++++++++++++
+ backend/drive/upload_internal_test.go |  76 +++++++++++++++
+ cmd/bisync/bilib/output.go            |  47 ++++++++++
+ cmd/bisync/bilib/output_test.go       |  47 ++++++++++
+ cmd/bisync/help.go                    |  12 +++
+ cmd/bisync/lockfile.go                | 130 ++++++++++++++++++++++----
+ cmd/bisync/lockfile_other.go          |  11 +++
+ cmd/bisync/lockfile_test.go           |  48 ++++++++++
+ cmd/bisync/lockfile_unix.go           |  14 +++
+ cmd/bisync/operations.go              | 120 +++++++++++++++++-------
+ cmd/bisync/rc.go                      |  27 +++---
+ fs/log/rclog.go                       |  89 ++++++++++++++++++
+ fs/log/rclog_test.go                  |  37 ++++++++
+ fs/log/slog.go                        |  27 ++++++
+ fs/log/slog_test.go                   |  14 +++
+ fs/rc/jobs/job.go                     |   7 ++
+ fs/rc/jobs/job_test.go                |   3 +
+ 20 files changed, 759 insertions(+), 62 deletions(-)
+ create mode 100644 backend/drive/retry_internal_test.go
+ create mode 100644 cmd/bisync/bilib/output_test.go
+ create mode 100644 cmd/bisync/lockfile_other.go
+ create mode 100644 cmd/bisync/lockfile_unix.go
+ create mode 100644 fs/log/rclog.go
+ create mode 100644 fs/log/rclog_test.go
+
+diff --git a/backend/drive/drive.go b/backend/drive/drive.go
+index 34305b0..a132560 100644
+--- a/backend/drive/drive.go
++++ b/backend/drive/drive.go
+@@ -968,6 +968,10 @@ func (f *Fs) shouldRetry(ctx context.Context, err error) (bool, error) {
+ 			} else if f.opt.StopOnUploadLimit && (reason == "quotaExceeded" || reason == "storageQuotaExceeded") {
+ 				fs.Errorf(f, "Received upload limit error: %v", err)
+ 				return false, fserrors.FatalError(err)
++			} else if reason == "storageQuotaExceeded" {
++				// The drive is full: retrying the whole sync can't succeed.
++				fs.Errorf(f, "Google Drive storage quota exceeded (the drive is full): %v", err)
++				return false, fserrors.NoRetryError(err)
+ 			} else if f.opt.StopOnUploadLimit && reason == "teamDriveFileLimitExceeded" {
+ 				fs.Errorf(f, "Received Shared Drive file limit error: %v", err)
+ 				return false, fserrors.FatalError(err)
+@@ -3329,7 +3333,9 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
+ 			return f.shouldRetry(ctx, err)
+ 		})
+ 		if err != nil {
+-			return
++			// Keep the current page token so the next poll resumes here
++			// instead of fetching a fresh StartPageToken and losing changes.
++			return pageToken, err
+ 		}
+ 
+ 		type entryType struct {
+@@ -3386,7 +3392,7 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
+ 		case changeList.NextPageToken != "":
+ 			pageToken = changeList.NextPageToken
+ 		default:
+-			return
++			return pageToken, nil
+ 		}
+ 	}
+ }
+diff --git a/backend/drive/drive_internal_test.go b/backend/drive/drive_internal_test.go
+index c4319ab..4486d1d 100644
+--- a/backend/drive/drive_internal_test.go
++++ b/backend/drive/drive_internal_test.go
+@@ -964,3 +964,19 @@ func TestRefillListRInputSendsQueuedDirectory(t *testing.T) {
+ 	require.Equal(t, listREntry{id: "folder", path: "folder"}, got)
+ 	wg.Done()
+ }
++
++// TestChangeNotifyRunnerKeepsPageTokenOnError checks that a failed
++// changes.list call returns the page token it was given, so the next poll
++// resumes from there instead of starting again from a fresh token and
++// losing the changes in between.
++func TestChangeNotifyRunnerKeepsPageTokenOnError(t *testing.T) {
++	f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(http.StatusBadRequest)
++		_, _ = io.WriteString(w, `{"error":{"code":400,"message":"bad request"}}`)
++	}))
++	f.dirCache = dircache.New("", "root-id", f)
++	nextPageToken, err := f.changeNotifyRunner(context.Background(), func(string, fs.EntryType) {}, "page-token")
++	require.Error(t, err)
++	assert.Equal(t, "page-token", nextPageToken)
++}
+diff --git a/backend/drive/retry_internal_test.go b/backend/drive/retry_internal_test.go
+new file mode 100644
+index 0000000..01a1388
+--- /dev/null
++++ b/backend/drive/retry_internal_test.go
+@@ -0,0 +1,19 @@
++package drive
++
++import (
++	"context"
++	"testing"
++
++	"github.com/rclone/rclone/fs/fserrors"
++	"github.com/stretchr/testify/assert"
++	"google.golang.org/api/googleapi"
++)
++
++func TestShouldRetryStorageQuotaExceeded(t *testing.T) {
++	f := &Fs{}
++	gerr := &googleapi.Error{Code: 403, Message: "The user's Drive storage quota has been exceeded.",
++		Errors: []googleapi.ErrorItem{{Reason: "storageQuotaExceeded"}}}
++	again, err := f.shouldRetry(context.Background(), gerr)
++	assert.False(t, again)
++	assert.True(t, fserrors.IsNoRetryError(err), "a full drive must not trigger a whole-sync retry")
++}
+diff --git a/backend/drive/upload.go b/backend/drive/upload.go
+index 054024a..4efd565 100644
+--- a/backend/drive/upload.go
++++ b/backend/drive/upload.go
+@@ -18,6 +18,7 @@ import (
+ 	"net/http"
+ 	"net/url"
+ 	"strconv"
++	"strings"
+ 
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/fs/fserrors"
+@@ -47,6 +48,9 @@ type resumableUpload struct {
+ 	ContentLength int64
+ 	// Return value
+ 	ret *drive.File
++	// committed is the byte count the server reported in its last
++	// 308 response, or -1 if it sent no Range header.
++	committed int64
+ }
+ 
+ // Upload the io.Reader in of size bytes with contentType and info
+@@ -143,6 +147,7 @@ func (rx *resumableUpload) transferChunk(ctx context.Context, start int64, chunk
+ 	}
+ 	defer googleapi.CloseBody(res)
+ 	if res.StatusCode == statusResumeIncomplete {
++		rx.committed = parseCommitted(res.Header.Get("Range"))
+ 		return res.StatusCode, nil
+ 	}
+ 	err = googleapi.CheckResponse(res)
+@@ -214,6 +219,32 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
+ 			}
+ 			return again, err
+ 		})
++		// If the server committed less than the whole chunk, send the rest.
++		for round := 0; err == nil && StatusCode == statusResumeIncomplete && round < maxPartialRounds; round++ {
++			committed := rx.committed
++			if committed < 0 || committed >= start+reqSize {
++				break // no Range header (assume all received) or all committed
++			}
++			if committed < start {
++				err = fmt.Errorf("drive: resumable upload: server committed %d bytes, before chunk start %d", committed, start)
++				break
++			}
++			off := committed - start
++			fs.Debugf(rx.remote, "Server committed %d of %d bytes of chunk at %d: resending the rest", off, reqSize, start)
++			rest := &offsetReadSeeker{rs: rw, off: off}
++			err = rx.f.pacer.Call(func() (bool, error) {
++				StatusCode, err = rx.transferChunk(ctx, committed, rest, reqSize-off)
++				again, err := rx.f.shouldRetry(ctx, err)
++				if StatusCode == statusResumeIncomplete || StatusCode == http.StatusCreated || StatusCode == http.StatusOK {
++					again = false
++					err = nil
++				}
++				return again, err
++			})
++			if err == nil && StatusCode == statusResumeIncomplete && rx.committed >= 0 && rx.committed <= committed {
++				err = fserrors.RetryErrorf("drive: resumable upload made no progress at byte %d", committed)
++			}
++		}
+ 		closeErr := rw.Close()
+ 		if err != nil {
+ 			return nil, err
+@@ -249,3 +280,39 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
+ 	}
+ 	return rx.ret, nil
+ }
++
++// maxPartialRounds limits how many times the rest of a partly committed
++// chunk is resent before giving up.
++const maxPartialRounds = 5
++
++// parseCommitted returns the number of bytes the server has committed
++// from a resumable upload "Range: bytes=0-N" header, or -1 if the
++// header is missing or not understood.
++func parseCommitted(rangeHeader string) int64 {
++	after, ok := strings.CutPrefix(rangeHeader, "bytes=0-")
++	if !ok {
++		return -1
++	}
++	end, err := strconv.ParseInt(after, 10, 64)
++	if err != nil || end < 0 {
++		return -1
++	}
++	return end + 1
++}
++
++// offsetReadSeeker presents rs from offset off onwards, so that
++// transferChunk's Seek(0, io.SeekStart) rewinds to off.
++type offsetReadSeeker struct {
++	rs  io.ReadSeeker
++	off int64
++}
++
++func (o *offsetReadSeeker) Read(p []byte) (int, error) { return o.rs.Read(p) }
++
++func (o *offsetReadSeeker) Seek(offset int64, whence int) (int64, error) {
++	if whence == io.SeekStart {
++		offset += o.off
++	}
++	n, err := o.rs.Seek(offset, whence)
++	return n - o.off, err
++}
+diff --git a/backend/drive/upload_internal_test.go b/backend/drive/upload_internal_test.go
+index 9a90fe9..c65992e 100644
+--- a/backend/drive/upload_internal_test.go
++++ b/backend/drive/upload_internal_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
++	"strconv"
+ 	"sync/atomic"
+ 	"testing"
+ 
+@@ -55,3 +56,78 @@ func TestResumableUploadRetry(t *testing.T) {
+ 	assert.Equal(t, "fake-id", info.Id)
+ 	assert.Equal(t, int32(2), attempts.Load(), "expected exactly one failed attempt and one retry")
+ }
++
++// TestResumableUploadPartialCommit checks that when the server commits
++// only part of a chunk (308 with a short Range), the rest of the chunk is
++// resent from the committed offset.
++func TestResumableUploadPartialCommit(t *testing.T) {
++	content := bytes.Repeat([]byte("0123456789"), 300) // one 3000 byte chunk
++	var received []byte
++	var calls atomic.Int32
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, err := io.ReadAll(r.Body)
++		require.NoError(t, err)
++		n := calls.Add(1)
++		if n == 1 {
++			assert.Equal(t, "bytes 0-2999/3000", r.Header.Get("Content-Range"))
++			// commit only the first 1000 bytes
++			received = append(received, body[:1000]...)
++			w.Header().Set("Range", "bytes=0-999")
++			w.WriteHeader(statusResumeIncomplete)
++			return
++		}
++		assert.Equal(t, "bytes 1000-2999/3000", r.Header.Get("Content-Range"), "should resume after the committed bytes")
++		received = append(received, body...)
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write([]byte(`{"id":"fake-id","name":"remote"}`))
++	}))
++	defer server.Close()
++
++	f := &Fs{
++		pacer:  fs.NewPacer(context.Background(), pacer.NewGoogleDrive()),
++		client: server.Client(),
++	}
++	f.opt.ChunkSize = fs.SizeSuffix(len(content))
++	rx := &resumableUpload{f: f, remote: "remote", URI: server.URL, Media: bytes.NewReader(content),
++		MediaType: "application/octet-stream", ContentLength: int64(len(content))}
++	info, err := rx.Upload(context.Background())
++	require.NoError(t, err)
++	assert.Equal(t, "fake-id", info.Id)
++	assert.Equal(t, int32(2), calls.Load())
++	assert.Equal(t, content, received, "server should end up with the whole file exactly once")
++}
++
++// TestResumableUploadMultiChunkFullCommit checks the normal multi-chunk
++// path is unchanged: each 308 commits the whole chunk.
++func TestResumableUploadMultiChunkFullCommit(t *testing.T) {
++	content := bytes.Repeat([]byte("abcdefghij"), 250) // 2500 bytes, chunks of 1000
++	var received []byte
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, err := io.ReadAll(r.Body)
++		require.NoError(t, err)
++		received = append(received, body...)
++		if len(received) < len(content) {
++			w.Header().Set("Range", "bytes=0-"+strconv.Itoa(len(received)-1))
++			w.WriteHeader(statusResumeIncomplete)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write([]byte(`{"id":"fake-id"}`))
++	}))
++	defer server.Close()
++	f := &Fs{pacer: fs.NewPacer(context.Background(), pacer.NewGoogleDrive()), client: server.Client()}
++	f.opt.ChunkSize = 1000
++	rx := &resumableUpload{f: f, remote: "remote", URI: server.URL, Media: bytes.NewReader(content),
++		MediaType: "application/octet-stream", ContentLength: int64(len(content))}
++	_, err := rx.Upload(context.Background())
++	require.NoError(t, err)
++	assert.Equal(t, content, received)
++}
++
++func TestParseCommitted(t *testing.T) {
++	assert.Equal(t, int64(1000), parseCommitted("bytes=0-999"))
++	assert.Equal(t, int64(1), parseCommitted("bytes=0-0"))
++	assert.Equal(t, int64(-1), parseCommitted(""))
++	assert.Equal(t, int64(-1), parseCommitted("bytes=5-9"))
++	assert.Equal(t, int64(-1), parseCommitted("bytes=0-x"))
++}
+diff --git a/cmd/bisync/bilib/output.go b/cmd/bisync/bilib/output.go
+index f83b6bd..b39950f 100644
+--- a/cmd/bisync/bilib/output.go
++++ b/cmd/bisync/bilib/output.go
+@@ -28,3 +28,50 @@ func CaptureOutput(fun func()) []byte {
+ 	defer mu.Unlock()
+ 	return buf.Bytes()
+ }
++
++var (
++	teeMu       sync.Mutex
++	teeCount    int
++	teeOldLevel slog.Level
++)
++
++// TeeOutput runs a function and returns a copy of the log output
++// produced while it ran, at log level INFO or more verbose.
++//
++// Unlike CaptureOutput the log output still goes to its usual
++// destination as it happens, and several TeeOutput calls may run at
++// once (e.g. concurrent rc jobs). The output includes everything logged
++// by the process during the call.
++func TeeOutput(fun func()) []byte {
++	var mu sync.Mutex
++	buf := &bytes.Buffer{}
++
++	teeMu.Lock()
++	if teeCount == 0 {
++		teeOldLevel = log.Handler.SetLevel(slog.LevelInfo)
++		if teeOldLevel < slog.LevelInfo {
++			log.Handler.SetLevel(teeOldLevel) // already more verbose
++		}
++	}
++	teeCount++
++	teeMu.Unlock()
++
++	remove := log.Handler.AddOutputRemovable(false, func(level slog.Level, text string) {
++		mu.Lock()
++		defer mu.Unlock()
++		buf.WriteString(text)
++	})
++	defer func() {
++		remove()
++		teeMu.Lock()
++		teeCount--
++		if teeCount == 0 {
++			log.Handler.SetLevel(teeOldLevel)
++		}
++		teeMu.Unlock()
++	}()
++	fun()
++	mu.Lock()
++	defer mu.Unlock()
++	return bytes.Clone(buf.Bytes())
++}
+diff --git a/cmd/bisync/bilib/output_test.go b/cmd/bisync/bilib/output_test.go
+new file mode 100644
+index 0000000..d10eb9f
+--- /dev/null
++++ b/cmd/bisync/bilib/output_test.go
+@@ -0,0 +1,47 @@
++package bilib
++
++import (
++	"context"
++	"log/slog"
++	"sync"
++	"testing"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/log"
++	"github.com/stretchr/testify/assert"
++)
++
++func TestTeeOutputConcurrent(t *testing.T) {
++	// fs.Infof is filtered by the config log level before the handler
++	ci := fs.GetConfig(context.Background())
++	oldCI := ci.LogLevel
++	ci.LogLevel = fs.LogLevelInfo
++	defer func() { ci.LogLevel = oldCI }()
++	old := log.Handler.SetLevel(slog.LevelWarn)
++	defer log.Handler.SetLevel(old)
++
++	start, done := make(chan struct{}), make(chan struct{})
++	var outA, outB []byte
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		outA = TeeOutput(func() {
++			fs.Infof(nil, "from A")
++			close(start)
++			<-done // B starts and finishes while A is still running
++			fs.Infof(nil, "A after B")
++		})
++	}()
++	go func() {
++		defer wg.Done()
++		<-start
++		outB = TeeOutput(func() { fs.Infof(nil, "from B") })
++		close(done)
++	}()
++	wg.Wait()
++	assert.Contains(t, string(outA), "from A")
++	assert.Contains(t, string(outA), "A after B", "A must keep capturing after B finishes")
++	assert.Contains(t, string(outB), "from B")
++	assert.Equal(t, slog.LevelWarn, log.Handler.SetLevel(slog.LevelWarn), "log level restored after both finish")
++}
+diff --git a/cmd/bisync/help.go b/cmd/bisync/help.go
+index 4e54277..e99e0b8 100644
+--- a/cmd/bisync/help.go
++++ b/cmd/bisync/help.go
+@@ -43,6 +43,18 @@ func RcHelp() string {
+ - dryRun - (bool) dry-run mode
+ - maxDelete - (int) Safety check on maximum percentage of deleted files allowed. If exceeded, the bisync run will abort. (default: {MAXDELETE}%)
+ `+GenerateParams()+`
++Note that a resyncMode other than "none" implies resync, even if resync
++is not set.
++
++Returns:
++
++- output - (string) the log output of the run
++- needsResync - (bool) the run aborted and needs a resync to recover
++- retryable - (bool) the run aborted but can be retried without resync
++- copied1to2 - (int) number of files queued for copying from path1 to path2
++- copied2to1 - (int) number of files queued for copying from path2 to path1
++- session, workDir, basePath, listing1, listing2, logFile - (string) details of the session
++
+ See [bisync command help](https://rclone.org/commands/rclone_bisync/)
+ and [full bisync description](https://rclone.org/bisync/)
+ for more information.
+diff --git a/cmd/bisync/lockfile.go b/cmd/bisync/lockfile.go
+index a91fb58..402b1a8 100644
+--- a/cmd/bisync/lockfile.go
++++ b/cmd/bisync/lockfile.go
+@@ -6,6 +6,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"os"
++	"path/filepath"
+ 	"strconv"
+ 	"sync"
+ 	"time"
+@@ -22,6 +23,7 @@ type lockFileOpt struct {
+ 	data        struct {
+ 		Session     string
+ 		PID         string
++		Host        string `json:",omitempty"`
+ 		TimeRenewed time.Time
+ 		TimeExpires time.Time
+ 	}
+@@ -34,24 +36,97 @@ func (b *bisyncRun) setLockFile() (err error) {
+ 		b.lockFile = b.basePath + ".lck"
+ 		if bilib.FileExists(b.lockFile) {
+ 			if !b.lockFileIsExpired() {
+-				errTip := Color(terminal.MagentaFg, "Tip: this indicates that another bisync run (of these same paths) either is still running or was interrupted before completion. \n")
+-				errTip += Color(terminal.MagentaFg, "If you're SURE you want to override this safety feature, you can delete the lock file with the following command, then run bisync again: \n")
+-				errTip += fmt.Sprintf(Color(terminal.HiRedFg, "rclone deletefile \"%s\""), b.lockFile)
+-				return fmt.Errorf(Color(terminal.RedFg, "prior lock file found: %s \n")+errTip, Color(terminal.HiYellowFg, b.lockFile))
++				return b.priorLockError()
++			}
++			// expired or stale: remove it so it can be recreated exclusively
++			if err = os.Remove(b.lockFile); err != nil && !errors.Is(err, os.ErrNotExist) {
++				return fmt.Errorf(Color(terminal.RedFg, "cannot remove expired lock file: %s: %w"), b.lockFile, err)
+ 			}
+ 		}
+ 
+-		pidStr := []byte(strconv.Itoa(os.Getpid()))
+-		if err = os.WriteFile(b.lockFile, pidStr, bilib.PermSecure); err != nil {
++		if err = b.createLockFile(); err != nil {
++			if errors.Is(err, os.ErrExist) {
++				// another bisync of these paths created it since we checked
++				return b.priorLockError()
++			}
+ 			return fmt.Errorf(Color(terminal.RedFg, "cannot create lock file: %s: %w"), b.lockFile, err)
+ 		}
+ 		fs.Debugf(nil, "Lock file created: %s", b.lockFile)
+-		b.renewLockFile()
++		if b.opt.MaxLock < basicallyforever {
++			fs.Infof(nil, Color(terminal.HiBlueFg, "lock file set for %v. Expiration: %v"), b.opt.MaxLock, b.lockFileOpt.data.TimeExpires)
++		}
+ 		b.lockFileOpt.stopRenewal = b.startLockRenewal()
+ 	}
+ 	return nil
+ }
+ 
++func (b *bisyncRun) priorLockError() error {
++	errTip := Color(terminal.MagentaFg, "Tip: this indicates that another bisync run (of these same paths) either is still running or was interrupted before completion. \n")
++	errTip += Color(terminal.MagentaFg, "If you're SURE you want to override this safety feature, you can delete the lock file with the following command, then run bisync again: \n")
++	errTip += fmt.Sprintf(Color(terminal.HiRedFg, "rclone deletefile \"%s\""), b.lockFile)
++	return fmt.Errorf(Color(terminal.RedFg, "prior lock file found: %s \n")+errTip, Color(terminal.HiYellowFg, b.lockFile))
++}
++
++// setLockData fills in the lock file contents for this run.
++func (b *bisyncRun) setLockData() {
++	b.lockFileOpt.data.Session = b.basePath
++	b.lockFileOpt.data.PID = strconv.Itoa(os.Getpid())
++	b.lockFileOpt.data.Host, _ = os.Hostname()
++	b.lockFileOpt.data.TimeRenewed = time.Now()
++	b.lockFileOpt.data.TimeExpires = time.Now().Add(time.Duration(b.opt.MaxLock))
++}
++
++// writeLockTemp writes the lock data to a new temporary file next to the
++// lock file and returns its name.
++func (b *bisyncRun) writeLockTemp() (string, error) {
++	f, err := os.CreateTemp(filepath.Dir(b.lockFile), filepath.Base(b.lockFile)+".tmp-*")
++	if err != nil {
++		return "", err
++	}
++	err = json.NewEncoder(f).Encode(b.lockFileOpt.data)
++	if cerr := f.Close(); err == nil {
++		err = cerr
++	}
++	if err == nil {
++		err = os.Chmod(f.Name(), bilib.PermSecure)
++	}
++	if err != nil {
++		_ = os.Remove(f.Name())
++		return "", err
++	}
++	return f.Name(), nil
++}
++
++// createLockFile creates the lock file exclusively with its full JSON
++// contents, so other runs never see a missing or partial lock. It
++// returns an error wrapping os.ErrExist if the lock file already exists.
++func (b *bisyncRun) createLockFile() error {
++	b.setLockData()
++	tmp, err := b.writeLockTemp()
++	if err != nil {
++		return err
++	}
++	defer func() { _ = os.Remove(tmp) }()
++	// A hard link is atomic and fails if the target exists.
++	err = os.Link(tmp, b.lockFile)
++	if err == nil || errors.Is(err, os.ErrExist) {
++		return err
++	}
++	// Hard links not supported here: fall back to O_EXCL.
++	f, err := os.OpenFile(b.lockFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, bilib.PermSecure)
++	if err != nil {
++		return err
++	}
++	err = json.NewEncoder(f).Encode(b.lockFileOpt.data)
++	if cerr := f.Close(); err == nil {
++		err = cerr
++	}
++	if err != nil {
++		_ = os.Remove(b.lockFile)
++	}
++	return err
++}
++
+ func (b *bisyncRun) removeLockFile() (err error) {
+ 	if b.lockFile != "" {
+ 		b.lockFileOpt.stopRenewal()
+@@ -77,17 +152,17 @@ func (b *bisyncRun) setLockFileExpiration() {
+ 
+ func (b *bisyncRun) renewLockFile() {
+ 	if b.lockFile != "" && bilib.FileExists(b.lockFile) {
+-
+-		b.lockFileOpt.data.Session = b.basePath
+-		b.lockFileOpt.data.PID = strconv.Itoa(os.Getpid())
+-		b.lockFileOpt.data.TimeRenewed = time.Now()
+-		b.lockFileOpt.data.TimeExpires = time.Now().Add(time.Duration(b.opt.MaxLock))
+-
+-		// save data file
+-		df, err := os.Create(b.lockFile)
++		b.setLockData()
++		// Replace atomically so readers never see a truncated lock file.
++		tmp, err := b.writeLockTemp()
+ 		b.handleErr(b.lockFile, "error renewing lock file", err, true, true)
+-		b.handleErr(b.lockFile, "error encoding JSON to lock file", json.NewEncoder(df).Encode(b.lockFileOpt.data), true, true)
+-		b.handleErr(b.lockFile, "error closing lock file", df.Close(), true, true)
++		if err == nil {
++			err = os.Rename(tmp, b.lockFile)
++			if err != nil {
++				_ = os.Remove(tmp)
++			}
++			b.handleErr(b.lockFile, "error replacing lock file", err, true, true)
++		}
+ 		if b.opt.MaxLock < basicallyforever {
+ 			fs.Infof(nil, Color(terminal.HiBlueFg, "lock file renewed for %v. New expiration: %v"), b.opt.MaxLock, b.lockFileOpt.data.TimeExpires)
+ 		}
+@@ -122,6 +197,12 @@ func (b *bisyncRun) lockFileIsExpired() bool {
+ 			fs.Errorf(b.lockFile, Color(terminal.RedFg, "Lock file exists, but contents are unreadable. (decode error: %v)"), decodeErr)
+ 			return false
+ 		}
++		if b.lockOwnerGone() {
++			fs.Infof(b.lockFile, Color(terminal.GreenFg, "Lock file found, but its bisync process (PID %s on this host) is no longer running. Will delete it and proceed."), b.lockFileOpt.data.PID)
++			markFailed(b.listing1) // the run was interrupted, so the listing is untrusted
++			markFailed(b.listing2)
++			return true
++		}
+ 		if !b.lockFileOpt.data.TimeExpires.IsZero() && b.lockFileOpt.data.TimeExpires.Before(time.Now()) {
+ 			fs.Infof(b.lockFile, Color(terminal.GreenFg, "Lock file found, but it expired at %v. Will delete it and proceed."), b.lockFileOpt.data.TimeExpires)
+ 			markFailed(b.listing1) // listing is untrusted so force revert to prior (if --recover) or create new ones (if --resync)
+@@ -134,6 +215,21 @@ func (b *bisyncRun) lockFileIsExpired() bool {
+ 	return false
+ }
+ 
++// lockOwnerGone reports whether the lock file was written by a process
++// on this host which is no longer running.
++func (b *bisyncRun) lockOwnerGone() bool {
++	d := b.lockFileOpt.data
++	host, err := os.Hostname()
++	if d.Host == "" || err != nil || d.Host != host {
++		return false // older lock file or another machine: can't tell
++	}
++	pid, err := strconv.Atoi(d.PID)
++	if err != nil || pid <= 0 {
++		return false
++	}
++	return !processRunning(pid)
++}
++
+ // StartLockRenewal renews the lockfile every --max-lock minus one minute.
+ //
+ // It returns a func which should be called to stop the renewal.
+diff --git a/cmd/bisync/lockfile_other.go b/cmd/bisync/lockfile_other.go
+new file mode 100644
+index 0000000..0af9cf3
+--- /dev/null
++++ b/cmd/bisync/lockfile_other.go
+@@ -0,0 +1,11 @@
++//go:build !unix
++
++package bisync
++
++// processRunning reports whether a process with this PID exists.
++//
++// Not implemented on this platform, so locks are assumed to be live and
++// only expire via --max-lock.
++func processRunning(pid int) bool {
++	return true
++}
+diff --git a/cmd/bisync/lockfile_test.go b/cmd/bisync/lockfile_test.go
+index 08b616b..efb04b3 100644
+--- a/cmd/bisync/lockfile_test.go
++++ b/cmd/bisync/lockfile_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/json"
+ 	"os"
+ 	"path/filepath"
++	"strconv"
+ 	"testing"
+ 	"time"
+ 
+@@ -88,3 +89,50 @@ func TestLockfileIsExpired_ValidNotExpired(t *testing.T) {
+ 	b := newTestLockfileBisyncRun(t, string(content), fs.Duration(5*time.Minute))
+ 	assert.False(t, b.lockFileIsExpired(), "valid lockfile with future expiry should not be expired")
+ }
++
++func lockJSON(t *testing.T, pid int, host string, expires time.Time) string {
++	t.Helper()
++	data := map[string]any{"Session": "test", "PID": strconv.Itoa(pid), "Host": host,
++		"TimeRenewed": time.Now(), "TimeExpires": expires}
++	content, err := json.Marshal(data)
++	require.NoError(t, err)
++	return string(content)
++}
++
++func TestLockfileIsExpired_OwnerGone(t *testing.T) {
++	host, err := os.Hostname()
++	require.NoError(t, err)
++	// a PID which can't be running
++	b := newTestLockfileBisyncRun(t, lockJSON(t, 1<<30, host, time.Now().Add(time.Hour)), basicallyforever)
++	assert.True(t, b.lockFileIsExpired(), "lock whose process is gone should be treated as expired")
++	assert.FileExists(t, b.listing1+"-err", "listings should be marked failed")
++}
++
++func TestLockfileIsExpired_OwnerAlive(t *testing.T) {
++	host, err := os.Hostname()
++	require.NoError(t, err)
++	b := newTestLockfileBisyncRun(t, lockJSON(t, os.Getpid(), host, time.Now().Add(time.Hour)), basicallyforever)
++	assert.False(t, b.lockFileIsExpired(), "lock held by a running process must stay valid")
++}
++
++func TestLockfileIsExpired_OtherHost(t *testing.T) {
++	b := newTestLockfileBisyncRun(t, lockJSON(t, 1<<30, "some-other-host.invalid", time.Now().Add(time.Hour)), basicallyforever)
++	assert.False(t, b.lockFileIsExpired(), "can't judge a PID from another host")
++}
++
++func TestCreateLockFile(t *testing.T) {
++	dir := t.TempDir()
++	b := &bisyncRun{lockFile: filepath.Join(dir, "x.lck"), opt: &Options{MaxLock: basicallyforever}, basePath: "base"}
++	require.NoError(t, b.createLockFile())
++	raw, err := os.ReadFile(b.lockFile)
++	require.NoError(t, err)
++	var got lockFileOpt
++	require.NoError(t, json.Unmarshal(raw, &got.data), "lock file must hold complete JSON from the start")
++	assert.Equal(t, strconv.Itoa(os.Getpid()), got.data.PID)
++	assert.False(t, got.data.TimeExpires.IsZero())
++
++	err = b.createLockFile()
++	assert.ErrorIs(t, err, os.ErrExist, "second create must fail exclusively")
++	entries, _ := os.ReadDir(dir)
++	assert.Len(t, entries, 1, "no temp files left behind")
++}
+diff --git a/cmd/bisync/lockfile_unix.go b/cmd/bisync/lockfile_unix.go
+new file mode 100644
+index 0000000..86076ac
+--- /dev/null
++++ b/cmd/bisync/lockfile_unix.go
+@@ -0,0 +1,14 @@
++//go:build unix
++
++package bisync
++
++import (
++	"errors"
++	"syscall"
++)
++
++// processRunning reports whether a process with this PID exists.
++func processRunning(pid int) bool {
++	err := syscall.Kill(pid, 0)
++	return err == nil || errors.Is(err, syscall.EPERM)
++}
+diff --git a/cmd/bisync/operations.go b/cmd/bisync/operations.go
+index 05b5d06..4c01e6d 100644
+--- a/cmd/bisync/operations.go
++++ b/cmd/bisync/operations.go
+@@ -45,6 +45,7 @@ type bisyncRun struct {
+ 	octx                 context.Context
+ 	fctx                 context.Context
+ 	InGracefulShutdown   bool
++	result               Result
+ 	CleanupCompleted     bool
+ 	SyncCI               *fs.ConfigInfo
+ 	CancelSync           context.CancelFunc
+@@ -69,15 +70,30 @@ type queues struct {
+ 	deletedonboth bilib.Names
+ }
+ 
++// Result summarises a bisync run for programmatic callers such as the rc API.
++type Result struct {
++	NeedsResync bool // aborted with a critical error: --resync is needed to recover
++	Retryable   bool // aborted, but can be retried without --resync (--resilient)
++	Copied1to2  int  // number of files queued for copying from Path1 to Path2
++	Copied2to1  int  // number of files queued for copying from Path2 to Path1
++}
++
+ // Bisync handles lock file, performs bisync run and checks exit status
+ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
++	_, err = BisyncWithResult(ctx, fs1, fs2, optArg)
++	return err
++}
++
++// BisyncWithResult is like Bisync but also returns a summary of the run.
++func BisyncWithResult(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (result Result, err error) {
++	var b *bisyncRun
+ 	opt := *optArg // ensure that input is never changed
+ 	// applyContext changes the config, so give it a copy
+ 	ctx, _ = fs.AddConfig(ctx)
+ 	if err = opt.applyContext(ctx); err != nil {
+-		return err
++		return b.resultOrEmpty(), err
+ 	}
+-	b := &bisyncRun{
++	b = &bisyncRun{
+ 		fs1:       fs1,
+ 		fs2:       fs2,
+ 		opt:       &opt,
+@@ -94,11 +110,11 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
+ 	opt.OrigBackupDir = ci.BackupDir
+ 	if opt.MaxDeleteRenamesAware {
+ 		if !ci.TrackRenames {
+-			return errors.New("--max-delete-renames-aware requires --track-renames")
++			return b.resultOrEmpty(), errors.New("--max-delete-renames-aware requires --track-renames")
+ 		}
+ 		b.trackRenamesStrategy, err = trackrenames.ParseStrategy(ci.TrackRenamesStrategy)
+ 		if err != nil {
+-			return err
++			return b.resultOrEmpty(), err
+ 		}
+ 	}
+ 
+@@ -110,21 +126,21 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
+ 
+ 	err = b.setCompareDefaults(ctx)
+ 	if err != nil {
+-		return err
++		return b.resultOrEmpty(), err
+ 	}
+ 
+ 	b.setResyncDefaults()
+ 
+ 	err = b.setResolveDefaults()
+ 	if err != nil {
+-		return err
++		return b.resultOrEmpty(), err
+ 	}
+ 
+ 	if b.workDir, err = filepath.Abs(opt.Workdir); err != nil {
+-		return fmt.Errorf("failed to make workdir absolute: %w", err)
++		return b.resultOrEmpty(), fmt.Errorf("failed to make workdir absolute: %w", err)
+ 	}
+ 	if err = os.MkdirAll(b.workDir, os.ModePerm); err != nil {
+-		return fmt.Errorf("failed to create workdir: %w", err)
++		return b.resultOrEmpty(), fmt.Errorf("failed to create workdir: %w", err)
+ 	}
+ 
+ 	// Produce a unique name for the sync operation
+@@ -137,13 +153,13 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
+ 
+ 	err = b.checkSyntax()
+ 	if err != nil {
+-		return err
++		return b.resultOrEmpty(), err
+ 	}
+ 
+ 	// Handle lock file
+ 	err = b.setLockFile()
+ 	if err != nil {
+-		return err
++		return b.resultOrEmpty(), err
+ 	}
+ 
+ 	b.queueOpt.logger = operations.NewLoggerOpt()
+@@ -158,24 +174,7 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
+ 					fs.Log(nil, Color(terminal.GreenFg, "No need to gracefully shutdown during --resync (just run it again.)"))
+ 				} else {
+ 					fs.Log(nil, Color(terminal.YellowFg, "Attempting to gracefully shutdown. (Send exit signal again for immediate un-graceful shutdown.)"))
+-					b.InGracefulShutdown = true
+-					if b.SyncCI != nil {
+-						fs.Infoc(nil, Color(terminal.YellowFg, "Telling Sync to wrap up early."))
+-						b.SyncCI.MaxTransfer = 1
+-						b.SyncCI.MaxDuration = fs.Duration(1 * time.Second)
+-						b.SyncCI.CutoffMode = fs.CutoffModeSoft
+-						gracePeriod := 30 * time.Second // TODO: flag to customize this?
+-						if !waitFor("Canceling Sync if not done in", gracePeriod, func() bool { return b.CleanupCompleted }) {
+-							fs.Log(nil, Color(terminal.YellowFg, "Canceling sync and cleaning up"))
+-							b.CancelSync()
+-							waitFor("Aborting Bisync if not done in", 60*time.Second, func() bool { return b.CleanupCompleted })
+-						}
+-					} else {
+-						// we haven't started to sync yet, so we're good.
+-						// no need to worry about the listing files, as we haven't overwritten them yet.
+-						b.CleanupCompleted = true
+-						fs.Log(nil, Color(terminal.GreenFg, "Graceful shutdown completed successfully."))
+-					}
++					b.gracefulShutdown(nil)
+ 				}
+ 				if !b.CleanupCompleted {
+ 					if !b.opt.Resync {
+@@ -192,8 +191,25 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
+ 	fnHandle := atexit.Register(finalise)
+ 	defer atexit.Unregister(fnHandle)
+ 
++	// Run bisync on a context which is not cancelled with the caller's
++	// (e.g. an rc job/stop) so that a cancellation can be handled with
++	// the same graceful shutdown as SIGINT instead of leaving the
++	// listings in a state which needs --resync.
++	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
++	defer cancelRun()
++	stopWatch := context.AfterFunc(ctx, func() {
++		if b.opt.Resync {
++			fs.Log(nil, Color(terminal.YellowFg, "Bisync cancelled during --resync (just run it again.)"))
++			cancelRun()
++			return
++		}
++		fs.Log(nil, Color(terminal.YellowFg, "Bisync cancelled: attempting to gracefully shutdown."))
++		b.gracefulShutdown(cancelRun)
++	})
++	defer stopWatch()
++
+ 	// run bisync
+-	err = b.runLocked(ctx)
++	err = b.runLocked(runCtx)
+ 
+ 	removeLockErr := b.removeLockFile()
+ 	if err == nil {
+@@ -202,7 +218,7 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
+ 
+ 	b.CleanupCompleted = true
+ 	if b.InGracefulShutdown {
+-		if err == context.Canceled || err == accounting.ErrorMaxTransferLimitReachedGraceful {
++		if errors.Is(err, context.Canceled) || errors.Is(err, accounting.ErrorMaxTransferLimitReachedGraceful) {
+ 			err = nil
+ 			b.critical = false
+ 		}
+@@ -213,6 +229,7 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
+ 
+ 	if b.critical {
+ 		if b.retryable && b.opt.Resilient && !b.opt.Resync {
++			b.result.Retryable = true
+ 			fs.Errorf(nil, Color(terminal.RedFg, "Bisync critical error: %v"), err)
+ 			fs.Error(nil, Color(terminal.YellowFg, "Bisync aborted. Error is retryable without --resync due to --resilient mode."))
+ 		} else {
+@@ -223,9 +240,10 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
+ 				_ = os.Rename(b.listing2, b.listing2+"-err")
+ 			}
+ 			fs.Errorf(nil, Color(terminal.RedFg, "Bisync critical error: %v"), err)
++			b.result.NeedsResync = true
+ 			fs.Error(nil, Color(terminal.RedFg, "Bisync aborted. Must run --resync to recover."))
+ 		}
+-		return ErrBisyncAborted
++		return b.resultOrEmpty(), ErrBisyncAborted
+ 	}
+ 	if b.abort && !b.InGracefulShutdown {
+ 		fs.Log(nil, Color(terminal.RedFg, "Bisync aborted. Please try again."))
+@@ -233,7 +251,7 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
+ 	if err == nil {
+ 		fs.Infoc(nil, Color(terminal.GreenFg, "Bisync successful"))
+ 	}
+-	return err
++	return b.resultOrEmpty(), err
+ }
+ 
+ // runLocked performs a full bisync run
+@@ -408,6 +426,7 @@ func (b *bisyncRun) runLocked(octx context.Context) (err error) {
+ 	} else {
+ 		fs.Infof(nil, "Applying changes")
+ 		results2to1, results1to2, queues, err = b.applyDeltas(octx, ds1, ds2)
++		b.result.Copied1to2, b.result.Copied2to1 = len(queues.copy1to2), len(queues.copy2to1)
+ 		if err != nil {
+ 			if b.InGracefulShutdown && (err == context.Canceled || err == accounting.ErrorMaxTransferLimitReachedGraceful || strings.Contains(err.Error(), "context canceled")) {
+ 				fs.Infof(nil, "Ignoring sync error due to Graceful Shutdown: %v", err)
+@@ -661,6 +680,43 @@ func (b *bisyncRun) debugFn(nametocheck string, fn func()) {
+ }
+ 
+ // waitFor runs fn() until it returns true or the timeout expires
++// resultOrEmpty returns the run summary, safe to call before b is set up.
++func (b *bisyncRun) resultOrEmpty() Result {
++	if b == nil {
++		return Result{}
++	}
++	return b.result
++}
++
++// gracefulShutdown asks a running sync to wrap up early so the listings
++// can be saved, cancelling it if it does not finish within the grace
++// period. If no sync has started yet, cancelRun (if not nil) is called
++// to stop the run, as the listings have not been overwritten.
++func (b *bisyncRun) gracefulShutdown(cancelRun context.CancelFunc) {
++	b.InGracefulShutdown = true
++	if b.SyncCI != nil {
++		fs.Infoc(nil, Color(terminal.YellowFg, "Telling Sync to wrap up early."))
++		b.SyncCI.MaxTransfer = 1
++		b.SyncCI.MaxDuration = fs.Duration(1 * time.Second)
++		b.SyncCI.CutoffMode = fs.CutoffModeSoft
++		gracePeriod := 30 * time.Second // TODO: flag to customize this?
++		if !waitFor("Canceling Sync if not done in", gracePeriod, func() bool { return b.CleanupCompleted }) {
++			fs.Log(nil, Color(terminal.YellowFg, "Canceling sync and cleaning up"))
++			b.CancelSync()
++			waitFor("Aborting Bisync if not done in", 60*time.Second, func() bool { return b.CleanupCompleted })
++		}
++	} else {
++		// we haven't started to sync yet, so we're good.
++		// no need to worry about the listing files, as we haven't overwritten them yet.
++		if cancelRun != nil {
++			cancelRun()
++		} else {
++			b.CleanupCompleted = true
++		}
++		fs.Log(nil, Color(terminal.GreenFg, "Graceful shutdown completed successfully."))
++	}
++}
++
+ func waitFor(msg string, totalWait time.Duration, fn func() bool) (ok bool) {
+ 	const individualWait = 1 * time.Second
+ 	for i := range int(totalWait / individualWait) {
+diff --git a/cmd/bisync/rc.go b/cmd/bisync/rc.go
+index a6139a2..d2b1243 100644
+--- a/cmd/bisync/rc.go
++++ b/cmd/bisync/rc.go
+@@ -5,7 +5,6 @@ import (
+ 	"context"
+ 	_ "embed"
+ 	"errors"
+-	"log"
+ 	"path/filepath"
+ 	"strconv"
+ 	"strings"
+@@ -173,8 +172,11 @@ func rcBisync(ctx context.Context, in rc.Params) (out rc.Params, err error) {
+ 		return nil, err
+ 	}
+ 
+-	output := bilib.CaptureOutput(func() {
+-		err = Bisync(octx, fs1, fs2, opt)
++	// TeeOutput leaves the normal log output alone (so it reaches the log
++	// file as it happens) and is safe with concurrent bisync jobs.
++	var result Result
++	output := bilib.TeeOutput(func() {
++		result, err = BisyncWithResult(octx, fs1, fs2, opt)
+ 	})
+ 
+ 	workDir, _ := filepath.Abs(DefaultWorkdir)
+@@ -183,15 +185,18 @@ func rcBisync(ctx context.Context, in rc.Params) (out rc.Params, err error) {
+ 	}
+ 	basePath := bilib.BasePath(ctx, workDir, fs1, fs2)
+ 
+-	_, _ = log.Writer().Write(output)
+ 	return rc.Params{
+-		"output":   string(output),
+-		"session":  bilib.SessionName(fs1, fs2),
+-		"workDir":  workDir,
+-		"basePath": basePath,
+-		"listing1": basePath + ".path1.lst",
+-		"listing2": basePath + ".path2.lst",
+-		"logFile":  fslog.Opt.File,
++		"needsResync": result.NeedsResync,
++		"retryable":   result.Retryable,
++		"copied1to2":  result.Copied1to2,
++		"copied2to1":  result.Copied2to1,
++		"output":      string(output),
++		"session":     bilib.SessionName(fs1, fs2),
++		"workDir":     workDir,
++		"basePath":    basePath,
++		"listing1":    basePath + ".path1.lst",
++		"listing2":    basePath + ".path2.lst",
++		"logFile":     fslog.Opt.File,
+ 	}, err
+ }
+ 
+diff --git a/fs/log/rclog.go b/fs/log/rclog.go
+new file mode 100644
+index 0000000..7b34121
+--- /dev/null
++++ b/fs/log/rclog.go
+@@ -0,0 +1,89 @@
++package log
++
++import (
++	"context"
++	"log/slog"
++	"sync"
++
++	"github.com/rclone/rclone/fs/rc"
++)
++
++// logRingSize is the number of recent log lines kept for core/log.
++const logRingSize = 2000
++
++type logLine struct {
++	Seq   int64  `json:"seq"`
++	Level string `json:"level"`
++	Text  string `json:"text"`
++}
++
++var logRing struct {
++	mu      sync.Mutex
++	started bool
++	lines   []logLine // circular buffer
++	next    int64     // seq of the next line to be written
++}
++
++func startLogRing() {
++	logRing.mu.Lock()
++	defer logRing.mu.Unlock()
++	if logRing.started {
++		return
++	}
++	logRing.started = true
++	logRing.lines = make([]logLine, logRingSize)
++	logRing.next = 1
++	Handler.AddOutput(false, func(level slog.Level, text string) {
++		logRing.mu.Lock()
++		defer logRing.mu.Unlock()
++		logRing.lines[logRing.next%logRingSize] = logLine{Seq: logRing.next, Level: slogLevelToString(level), Text: text}
++		logRing.next++
++	})
++}
++
++func init() {
++	rc.Add(rc.Call{
++		Path:  "core/log",
++		Fn:    rcLog,
++		Title: "Returns recent log lines.",
++		Help: `This returns log lines from an in-memory buffer of the most recent
++2000 lines, so a client can show the log while jobs run.
++
++The buffer starts on the first call to core/log, so lines logged before
++that are not available. Lines are logged at the current log level, and
++are not split by job.
++
++Parameters:
++
++- since - only return lines with a seq greater than this (default 0)
++
++Returns:
++
++- lines - list of {seq, level, text}
++- next - pass this as "since" in the next call
++- dropped - true if lines after "since" have already been discarded
++`,
++	})
++}
++
++func rcLog(ctx context.Context, in rc.Params) (out rc.Params, err error) {
++	since, err := in.GetInt64("since")
++	if rc.NotErrParamNotFound(err) {
++		return nil, err
++	}
++	startLogRing()
++	logRing.mu.Lock()
++	defer logRing.mu.Unlock()
++	first := max(int64(1), logRing.next-logRingSize)
++	dropped := since+1 < first
++	from := max(since+1, first)
++	lines := make([]logLine, 0, logRing.next-from)
++	for seq := from; seq < logRing.next; seq++ {
++		lines = append(lines, logRing.lines[seq%logRingSize])
++	}
++	return rc.Params{
++		"lines":   lines,
++		"next":    logRing.next - 1,
++		"dropped": dropped,
++	}, nil
++}
+diff --git a/fs/log/rclog_test.go b/fs/log/rclog_test.go
+new file mode 100644
+index 0000000..a3b8a05
+--- /dev/null
++++ b/fs/log/rclog_test.go
+@@ -0,0 +1,37 @@
++package log
++
++import (
++	"context"
++	"testing"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/rc"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestRcLog(t *testing.T) {
++	call := rc.Calls.Get("core/log")
++	require.NotNil(t, call)
++	out, err := call.Fn(context.Background(), rc.Params{})
++	require.NoError(t, err)
++	since := out["next"].(int64)
++	fs.Errorf(nil, "hello from the ring")
++	out, err = call.Fn(context.Background(), rc.Params{"since": since})
++	require.NoError(t, err)
++	lines := out["lines"].([]logLine)
++	require.Len(t, lines, 1)
++	assert.Contains(t, lines[0].Text, "hello from the ring")
++	assert.Equal(t, "ERROR", lines[0].Level)
++	assert.Equal(t, since+1, lines[0].Seq)
++	assert.Equal(t, false, out["dropped"])
++
++	// overflow the ring and check dropped is reported
++	for range logRingSize + 10 {
++		fs.Errorf(nil, "filler")
++	}
++	out, err = call.Fn(context.Background(), rc.Params{"since": since})
++	require.NoError(t, err)
++	assert.Equal(t, true, out["dropped"])
++	assert.Len(t, out["lines"].([]logLine), logRingSize)
++}
+diff --git a/fs/log/slog.go b/fs/log/slog.go
+index 21719ef..9aac8c1 100644
+--- a/fs/log/slog.go
++++ b/fs/log/slog.go
+@@ -141,6 +141,7 @@ type OutputHandler struct {
+ 	mu          sync.Mutex
+ 	output      []outputFn    // log to writer if empty or the last item
+ 	outputExtra []outputExtra // log to all these additional places
++	extraID     int           // last id given to an outputExtra
+ 	format      logFormat     // protected by mu
+ 	jsonBuf     bytes.Buffer
+ 	jsonHandler *slog.JSONHandler
+@@ -150,6 +151,7 @@ type OutputHandler struct {
+ type outputExtra struct {
+ 	json   bool
+ 	output outputFn
++	id     int
+ }
+ 
+ // Define the type of the override logger
+@@ -222,6 +224,31 @@ func (h *OutputHandler) AddOutput(json bool, fn outputFn) {
+ 	})
+ }
+ 
++// AddOutputRemovable is like AddOutput but returns a function which
++// removes this destination again. Unlike SetOutput/ResetOutput it does
++// not divert the normal log output, so it is safe to use from several
++// goroutines at once (e.g. concurrent rc jobs).
++func (h *OutputHandler) AddOutputRemovable(json bool, fn outputFn) (remove func()) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	h.extraID++
++	id := h.extraID
++	h.outputExtra = append(h.outputExtra, outputExtra{json: json, output: fn, id: id})
++	return func() {
++		h.mu.Lock()
++		defer h.mu.Unlock()
++		// Handle may be iterating over the old slice outside the lock,
++		// so build a new one rather than editing in place.
++		kept := make([]outputExtra, 0, len(h.outputExtra))
++		for _, out := range h.outputExtra {
++			if out.id != id {
++				kept = append(kept, out)
++			}
++		}
++		h.outputExtra = kept
++	}
++}
++
+ // SetLevel sets a new log level, returning the old one.
+ func (h *OutputHandler) SetLevel(level slog.Level) slog.Level {
+ 	h.mu.Lock()
+diff --git a/fs/log/slog_test.go b/fs/log/slog_test.go
+index d9179b5..977242c 100644
+--- a/fs/log/slog_test.go
++++ b/fs/log/slog_test.go
+@@ -407,3 +407,17 @@ func TestHandleFormatFlags(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestAddOutputRemovable(t *testing.T) {
++	var a, b []string
++	removeA := Handler.AddOutputRemovable(false, func(_ slog.Level, text string) { a = append(a, text) })
++	removeB := Handler.AddOutputRemovable(false, func(_ slog.Level, text string) { b = append(b, text) })
++	fs.Errorf(nil, "one")
++	removeA()
++	fs.Errorf(nil, "two")
++	removeB()
++	fs.Errorf(nil, "three")
++	assert.Len(t, a, 1)
++	assert.Len(t, b, 2, "removing A must not remove B")
++	assert.Contains(t, b[1], "two")
++}
+diff --git a/fs/rc/jobs/job.go b/fs/rc/jobs/job.go
+index 5d6e11b..6b92e9f 100644
+--- a/fs/rc/jobs/job.go
++++ b/fs/rc/jobs/job.go
+@@ -387,6 +387,13 @@ func rcJobStatus(ctx context.Context, in rc.Params) (out rc.Params, err error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("reshape failed in job status: %w", err)
+ 	}
++	// Documented above but previously never returned. Only while running,
++	// so finished jobs don't re-create pruned stats groups.
++	if job.Group != "" && !job.Finished {
++		if progress, err := accounting.StatsGroup(ctx, job.Group).RemoteStats(true); err == nil {
++			out["progress"] = progress
++		}
++	}
+ 	return out, nil
+ }
+ 
+diff --git a/fs/rc/jobs/job_test.go b/fs/rc/jobs/job_test.go
+index 60c5047..e7234b9 100644
+--- a/fs/rc/jobs/job_test.go
++++ b/fs/rc/jobs/job_test.go
+@@ -572,6 +572,9 @@ func TestRcJobStatus(t *testing.T) {
+ 	assert.Equal(t, "", out["error"])
+ 	assert.Equal(t, false, out["finished"])
+ 	assert.Equal(t, false, out["success"])
++	progress, ok := out["progress"].(rc.Params)
++	require.True(t, ok, "running job should report progress")
++	assert.Contains(t, progress, "bytes")
+ 
+ 	in = rc.Params{"jobid": 123123123}
+ 	_, err = call.Fn(context.Background(), in)
+-- 
+2.53.0
+

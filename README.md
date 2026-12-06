@@ -33,7 +33,7 @@ It uses its own rclone (`/usr/lib/rclone-desk/rclone`), started as a private
 Download the `.deb` from [Releases](https://github.com/Joey-Magnus/rclone-desk/releases), then:
 
 ```bash
-sudo apt install ./rclone-desk_1.0.0_amd64.deb
+sudo apt install ./rclone-desk_1.1.0_amd64.deb
 ```
 
 If apt prints `Download is performed unsandboxed as root ... couldn't be accessed by
@@ -58,56 +58,37 @@ applies `patches/` and builds it with `CGO_ENABLED=0`.
 Logs are written to `~/.cache/rclone-desk/` (`rclone-desk.log`, `rclone.log`,
 `crash.log`). Settings are saved in `~/.config/rclone-desk/state.json`.
 
-## rclone review: suggested improvements
+## rclone improvements
 
-This review covers upstream commit `2884f21` (2026-12-04). Items marked
-**patched** are fixed in the bundled binary (`patches/`).
+The review of upstream commit `2884f21` turned up the issues below. All of
+them are fixed in the bundled rclone (`patches/`), and each was sent
+upstream: a pull request for the small bug fixes, and an issue with a
+ready branch for the bigger changes, as rclone's contributing guide asks.
 
-1. **Bug: `sync/bisync` over rc takes over the process-wide logger.**
-   (`cmd/bisync/rc.go:176`)
-   - It changes the global log level and output, and restores them by popping a
-     shared stack.
-   - Two bisync jobs at once pop each other's capture.
-   - Logs from mounts and other jobs vanish into the bisync buffer.
-   - The log is only written out at the end, so nothing shows while it runs.
-   - *Workaround here:* jobs run one at a time.
-   - *Fix:* collect output with `log.Handler.AddOutput` instead of redirecting.
-2. **Stopping a bisync with `job/stop` forces a full `--resync`.**
-   (`cmd/bisync/operations.go:412`)
-   - Graceful shutdown only happens on a signal. A cancelled rc context is
-     marked critical.
-   - *Fix:* watch `ctx.Done()` and run the same graceful cutoff. Until then the
-     app warns before stopping.
-3. **Bug (patched): Drive change polling drops changes after a temporary
-   error.** (`backend/drive/drive.go:3332`)
-   - `changeNotifyRunner` returned an empty page token on error, so the next
-     poll started from a fresh token.
-   - Every change made in the meantime was skipped, and mounts showed stale
-     listings.
-4. **`job/status` documents a `progress` field it never returned (patched).**
-   - It now returns the job group's stats while the job runs.
-5. **Bug: bisync lock files never expire after a crash, and creating them isn't
-   atomic.** (`cmd/bisync/lockfile.go`)
-   - The default `--max-lock` is effectively forever, and the PID is never
-     checked.
-   - The lock is created with check-then-write instead of `O_EXCL`.
-   - *Workaround here:* the app passes `maxLock=2m`. Bisync renews the lock
-     while it runs.
-6. **bisync over rc returns only text.** A GUI has to scrape output to find
-   "needs resync" or conflicts. It should add `needsResync`, `retryable` and
-   per-direction counts.
-7. **Drive resumable upload ignores the committed `Range` on HTTP 308.**
-   (`backend/drive/upload.go:211`) After retries run out, the whole file
-   restarts. (Uncertain how often Google commits less than a full chunk.)
-8. **"Drive full" (`storageQuotaExceeded`) is retried** unless
-   `--drive-stop-on-upload-limit` is set, which re-runs whole syncs for
-   nothing. It should be `NoRetryError`.
-9. **No log streaming over rc.** A ring buffer with `core/log?since=` would let
-   GUIs show live logs.
-10. **`resyncMode` quietly turns on resync.** Passing `resyncMode=newer` to
-    `sync/bisync` without `resync` still runs a full resync every time, so
-    deletes never propagate. I found this through this app's end-to-end test.
-    The rc docs should say so, or `resyncMode` should be ignored unless
-    `resync` is set.
-11. **OAuth uses one fixed port (53682)**, so only one sign-in can run at a time.
-    The GUI serialises sign-ins.
+| Change | Upstream |
+|---|---|
+| drive: fix changes missed after a failed change-notify poll (mounts went stale) | [PR #10552](https://github.com/rclone/rclone/pull/10552) |
+| rc: return the `progress` field documented for `job/status` | [PR #10553](https://github.com/rclone/rclone/pull/10553) |
+| drive: don't retry the whole sync when the drive is full | [PR #10554](https://github.com/rclone/rclone/pull/10554) |
+| drive: resume uploads from the offset the server committed (HTTP 308 `Range`) | [issue #10555](https://github.com/rclone/rclone/issues/10555) |
+| bisync: stop `sync/bisync` over rc taking over the process log (broke concurrent jobs, hid live logs) | [issue #10556](https://github.com/rclone/rclone/issues/10556) |
+| rc: `core/log` to read recent log lines while jobs run | [issue #10557](https://github.com/rclone/rclone/issues/10557) |
+| bisync: stopping a job with `job/stop` shuts down gracefully, so no `--resync` is needed | [issue #10558](https://github.com/rclone/rclone/issues/10558) |
+| bisync: atomic lock files; locks left by dead processes are cleared | [issue #10559](https://github.com/rclone/rclone/issues/10559) |
+| bisync: `needsResync`, `retryable` and copy counts in rc results; documented that `resyncMode` implies resync | [issue #10560](https://github.com/rclone/rclone/issues/10560) |
+
+How they were tested:
+
+- **New unit tests:** every change has new unit tests. The Drive token fix's
+  test was checked to fail without the fix.
+- **bisync golden suite:** all 130 cases pass with `-race`.
+- **`make quicktest`:** clean. The only failure is `cmd/gitannex`, which
+  needs `rclone` on PATH and fails on unmodified master too.
+- **End-to-end:** this app's test (`tests/e2e.py`) has 31 checks against
+  the built daemon, including:
+  - graceful stop
+  - stale-lock recovery
+  - parallel two-way syncs
+  - live log
+- **Not tested:** the Drive changes have not been run against a real Google
+  Drive account.

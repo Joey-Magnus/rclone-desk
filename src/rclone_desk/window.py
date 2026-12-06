@@ -9,7 +9,7 @@ from PyQt6.QtCore import QSize, Qt, QTimer, QUrl
 from PyQt6.QtGui import QAction, QCloseEvent, QDesktopServices, QIcon
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QFormLayout, QHBoxLayout, QHeaderView,
                              QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
-                             QMessageBox, QPushButton, QScrollArea, QSpinBox, QSplitter,
+                             QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter,
                              QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem,
                              QToolButton, QVBoxLayout, QWidget)
 
@@ -269,15 +269,8 @@ class MainWindow(QMainWindow):
 
     def stop_pair(self, pid):
         pair = self.store.pair(pid)
-        if pair.mode == "bisync" and pid in self.engine.running:
-            # rclone treats a cancelled bisync as critical, so the next run must resync.
-            if QMessageBox.question(
-                    self, "Stop two-way sync?",
-                    "Stopping a two-way sync part-way means the next run has to compare every file "
-                    "again (a resync), which is slower but safe.\n\nStop now?") != QMessageBox.StandardButton.Yes:
-                return
-            pair.initialised = False
-            self.store.save()
+        # The bundled rclone wraps a stopped bisync up gracefully (see patches/),
+        # finishing the file in flight and saving its listings, so no resync is needed.
         self.engine.stop(pid)
 
     def repair_pair(self, pid):
@@ -456,12 +449,40 @@ class MainWindow(QMainWindow):
         self.log_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.log_tbl.setShowGrid(False)
         self.log_tbl.setWordWrap(True)
+        self.live_log = QPlainTextEdit()
+        self.live_log.setReadOnly(True)
+        self.live_log.setMaximumBlockCount(3000)
+        self.live_log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        f = self.live_log.font()
+        f.setFamily("monospace")
+        f.setStyleHint(f.StyleHint.Monospace)
+        self.live_log.setFont(f)
+        self.live_log.setPlaceholderText("rclone's log appears here as it runs.")
         split.addWidget(self.xfer)
         split.addWidget(self.log_tbl)
-        split.setSizes([200, 400])
+        split.addWidget(self.live_log)
+        split.setSizes([160, 260, 220])
+        self.log_since = 0
+        self.log_timer = QTimer(self, interval=2000, timeout=self._poll_log)
         p.stack.addWidget(split)
         p.stack.setCurrentWidget(split)
         self.pages.addWidget(p)
+
+    def _poll_log(self):
+        def ok(res):
+            if res.get("dropped") and self.log_since:
+                self.live_log.appendPlainText("\u2026 (older lines skipped)")
+            text = "".join(line.get("text", "") for line in res.get("lines") or [])
+            if text:
+                bar = self.live_log.verticalScrollBar()
+                at_end = bar.value() >= bar.maximum() - 4
+                self.live_log.appendPlainText(text.rstrip("\n"))
+                if at_end:
+                    bar.setValue(bar.maximum())
+            self.log_since = res.get("next", self.log_since)
+
+        # core/log only exists in the bundled (patched) rclone; stop polling otherwise.
+        self.rc.call("core/log", {"since": self.log_since}, ok, lambda _e: self.log_timer.stop(), quiet=True)
 
     def _update_transfers(self, stats):
         rows = stats.get("transferring") or []
@@ -638,6 +659,8 @@ class MainWindow(QMainWindow):
             if m.auto:
                 self.mount(m, quiet=True)
         self.engine.start()
+        self.log_timer.start()
+        self._poll_log()
         self._update_status()
 
     def closeEvent(self, e: QCloseEvent):
