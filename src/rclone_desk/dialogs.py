@@ -340,8 +340,24 @@ class PairDialog(QDialog):
         adv.setCheckable(True)
         adv.setChecked(False)
         al = QFormLayout(adv)
-        self.skip_gdocs = QCheckBox("Skip Google Docs, Sheets and Slides (they can't be synced as real files)")
-        al.addRow(self.skip_gdocs)
+        self.unselected = list(pair.unselected) if pair else []
+        fr = QHBoxLayout()
+        self.folders_lbl = muted("")
+        choose = QPushButton(icon("view-list-tree", "folder"), "Choose folders…")
+        choose.clicked.connect(self._choose_folders)
+        fr.addWidget(self.folders_lbl, 1)
+        fr.addWidget(choose)
+        al.addRow("Folders to sync", fr)
+        self.keep_versions = QCheckBox("Keep files that a sync replaces or deletes, so they can be put back")
+        al.addRow(self.keep_versions)
+        self.gdocs = QComboBox()
+        self.gdocs.addItem("Skip them (they are not real files)", "skip")
+        self.gdocs.addItem("Download as Word, Excel and PowerPoint files", "office")
+        self.gdocs.addItem("Download as PDF", "pdf")
+        al.addRow("Google Docs, Sheets, Slides", self.gdocs)
+        self.gdocs_help = muted("Downloading Docs works with “Mirror to computer” only: an exported copy can't be "
+                                "synced back as a Google Doc.")
+        al.addRow(self.gdocs_help)
         self.conflict = QComboBox()
         for k, label in [("newer", "Keep the newer file"), ("older", "Keep the older file"),
                          ("larger", "Keep the larger file"), ("path1", "Computer wins"),
@@ -381,13 +397,36 @@ class PairDialog(QDialog):
         for b in self.mode_group.buttons():
             b.setChecked(b.property("mode") == p.mode)
         self.interval.setValue(p.interval_min)
-        self.skip_gdocs.setChecked(p.skip_gdocs)
+        self.keep_versions.setChecked(p.keep_versions)
+        self.gdocs.setCurrentIndex(max(0, self.gdocs.findData(p.gdocs)))
+        self.mode_group.buttonToggled.connect(lambda *_: self._mode_changed())
+        self._mode_changed()
+        self._folders_text()
         self.conflict.setCurrentIndex(max(0, self.conflict.findData(p.conflict)))
         self.max_delete.setValue(p.max_delete)
         self.excludes.setPlainText("\n".join(p.excludes if pair else DEFAULT_EXCLUDES))
         self.local.textChanged.connect(self._autoname)
         self.rpath.textChanged.connect(self._autoname)
         self._autoname()
+
+    def _mode_changed(self):
+        mode = next((b.property("mode") for b in self.mode_group.buttons() if b.isChecked()), "bisync")
+        self.gdocs.setEnabled(mode == "download")
+        self.gdocs_help.setVisible(mode != "download")
+
+    def _folders_text(self):
+        n = len(self.unselected)
+        self.folders_lbl.setText("Everything in the cloud folder" if not n else f"All except {n} folder(s) you unticked")
+
+    def _choose_folders(self):
+        from .tools import FolderSelectDialog
+        acct = self.account.currentData()
+        if not acct:
+            return
+        d = FolderSelectDialog(self.rc, acct, self.rpath.text(), self.unselected, self)
+        if d.exec():
+            self.unselected = d.result_unselected()
+            self._folders_text()
 
     def _autoname(self):
         if self.editing:
@@ -429,7 +468,12 @@ class PairDialog(QDialog):
         p.name = self.name.text().strip() or self.name.placeholderText()
         p.local, p.remote, p.mode = local, remote, mode
         p.interval_min = self.interval.value()
-        p.skip_gdocs = self.skip_gdocs.isChecked()
+        p.keep_versions = self.keep_versions.isChecked()
+        p.gdocs = self.gdocs.currentData() if mode == "download" else "skip"
+        p.skip_gdocs = p.gdocs == "skip"
+        if sorted(self.unselected) != sorted(p.unselected) and mode == "bisync":
+            p.initialised = False      # a different folder selection needs a fresh comparison
+        p.unselected = list(self.unselected)
         p.conflict = self.conflict.currentData()
         p.max_delete = self.max_delete.value()
         p.excludes = [ln.strip() for ln in self.excludes.toPlainText().splitlines() if ln.strip()]

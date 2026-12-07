@@ -145,6 +145,43 @@ class RcClient(QObject):
         return reply
 
 
+def run_job(rc: "RcClient", method: str, params: dict, ok, err, owner: QObject | None = None):
+    """Run a long call as an rclone job and report its output when it ends.
+
+    Unlike a plain call this survives slow operations without holding an HTTP
+    request open, and the job can be stopped with the returned handle's stop().
+    """
+    class Handle:
+        jobid = None
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+            if self.jobid is not None:
+                rc.call("job/stop", {"jobid": self.jobid}, quiet=True)
+
+    h = Handle()
+
+    def poll():
+        def st(res):
+            if not res.get("finished"):
+                QTimer.singleShot(700, poll)
+            elif res.get("success"):
+                ok(res.get("output") or {})
+            else:
+                err("Stopped" if h.stopped else (res.get("error") or "failed"))
+        rc.call("job/status", {"jobid": h.jobid}, st, err)
+
+    def started(res):
+        h.jobid = res.get("jobid")
+        if h.stopped:
+            h.stop()
+        poll()
+
+    rc.call(method, {**params, "_async": True}, started, err)
+    return h
+
+
 def _redact(params):
     if not isinstance(params, dict):
         return params

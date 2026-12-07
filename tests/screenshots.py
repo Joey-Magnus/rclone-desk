@@ -5,12 +5,13 @@ import os
 import sys
 import tempfile
 import time
-import faulthandler; faulthandler.dump_traceback_later(25, exit=True)
+import faulthandler; faulthandler.dump_traceback_later(60, exit=True)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = sys.argv[1]
 home = tempfile.mkdtemp()
-os.environ.update(XDG_CONFIG_HOME=f"{home}/cfg", XDG_CACHE_HOME=f"{home}/cache")
+os.environ.update(XDG_CONFIG_HOME=f"{home}/cfg", XDG_CACHE_HOME=f"{home}/cache", XDG_DATA_HOME=f"{home}/data",
+                  RCLONE_DESK_INSTANCE="-shots")
 os.makedirs(f"{home}/cfg/rclone-desk")
 os.makedirs(f"{home}/docs")
 now = time.time()
@@ -21,7 +22,10 @@ json.dump({"pairs": [
      "id": "b2", "last_run": now - 7200, "last_ok": False, "last_msg": "googleapi: Error 403: rate limit exceeded"},
     {"name": "Thesis", "local": f"{home}/docs", "remote": "work:Thesis", "mode": "download", "interval_min": 0,
      "id": "c3", "enabled": False},
-], "mounts": [{"remote": "gdrive:", "mountpoint": f"{home}/GoogleDrive"}]}, open(f"{home}/cfg/rclone-desk/state.json", "w"))
+], "mounts": [{"remote": "gdrive:", "mountpoint": f"{home}/GoogleDrive"}],
+   "shares": [{"remote": "gdrive:Films", "kind": "dlna", "port": 8080},
+              {"remote": "gdrive:Photos", "kind": "http", "port": 8081, "user": "me", "password": "x"}],
+   "settings": {"check_updates": False}}, open(f"{home}/cfg/rclone-desk/state.json", "w"))
 
 wrapper = f"{home}/rclone"
 with open(wrapper, "w") as f:
@@ -48,8 +52,9 @@ def step():
         w.mount = lambda m, quiet=False: None   # don't try to mount
         w.resize(1100, 720)
         w.engine.run("a1")                       # show a live sync
+        w._update_available("9.9.9", "")           # show the update banner
     i = len(shots)
-    if i < 5:
+    if i < 7:
         w.nav.setCurrentRow(i)
         QTimer.singleShot(2500 if i == 0 else 900, lambda: (w.grab().save(f"{OUT}/page{i}.png"), shots.append(i), step()))
     else:

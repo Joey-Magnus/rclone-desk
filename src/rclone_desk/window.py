@@ -13,11 +13,15 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QFormLayout, QHBoxLayout, 
                              QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem,
                              QToolButton, QVBoxLayout, QWidget)
 
-from . import paths
-from .dialogs import ConnectDriveDialog, MountDialog, PairDialog, RemoteFolderDialog
+from . import paths, serve
+from .accounts import ClientIdDialog, CryptDialog, FormAccountDialog, OAuthAccountDialog, ProviderPicker
+from .browser import FileBrowser
+from .dialogs import ConnectDriveDialog, MountDialog, PairDialog
 from .engine import Event, SyncEngine
 from .rc import RcClient
 from .store import Store
+from .tools import ArchiveDialog, DedupeDialog, VerifyDialog
+from .updater import Updater, installed_version, vtuple
 from .widgets import (AMBER, BLUE, GREEN, RED, AccountCard, Badge, Card, EmptyState, PairCard,
                       heading, human_bytes, icon, muted, stylesheet)
 
@@ -88,6 +92,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.rc, self.store, self.engine = rc, store, engine
         self.remotes: dict[str, str] = {}
+        self.remote_cfg: dict[str, dict] = {}
+        self.share_ids: dict[str, str] = {}      # Share.id -> running rclone server id
+        self.restart_requested = False
+        self.updater = Updater(self)
         self.cards: dict[str, PairCard] = {}
         self.acct_cards: dict[str, AccountCard] = {}
         self.quitting = False
@@ -113,7 +121,7 @@ class MainWindow(QMainWindow):
         bt = QVBoxLayout()
         bt.setSpacing(0)
         bt.addWidget(heading(paths.APP_NAME, 1.15))
-        bt.addWidget(muted("Google Drive sync"))
+        bt.addWidget(muted("Cloud sync"))
         brand.addLayout(bt, 1)
         sl.addLayout(brand)
         sl.addSpacing(12)
@@ -129,18 +137,45 @@ class MainWindow(QMainWindow):
         sl.addWidget(self.version_lbl)
         root.addWidget(side)
 
+        right = QVBoxLayout()
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(0)
+        self.banner = QWidget()
+        self.banner.setObjectName("banner")
+        self.banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        bl = QHBoxLayout(self.banner)
+        bl.setContentsMargins(28, 8, 28, 8)
+        self.banner_lbl = QLabel()
+        self.banner_lbl.setOpenExternalLinks(True)
+        bl.addWidget(self.banner_lbl, 1)
+        self.banner_btn = QPushButton(icon("system-software-update", "download"), "Install")
+        self.banner_btn.clicked.connect(self._install_update)
+        bl.addWidget(self.banner_btn)
+        later = QToolButton()
+        later.setIcon(icon("window-close", "dialog-close"))
+        later.setAutoRaise(True)
+        later.setToolTip("Not now")
+        later.clicked.connect(self.banner.hide)
+        bl.addWidget(later)
+        self.banner.hide()
+        right.addWidget(self.banner)
         self.pages = QStackedWidget()
-        root.addWidget(self.pages, 1)
+        right.addWidget(self.pages, 1)
+        root.addLayout(right, 1)
         self.setCentralWidget(central)
 
         self._build_sync_page()
         self._build_accounts_page()
+        self._build_files_page()
         self._build_mounts_page()
+        self._build_shares_page()
         self._build_activity_page()
         self._build_settings_page()
         for text, icons in [("Sync folders", ("folder-sync", "emblem-synchronizing", "view-refresh")),
                             ("Accounts", ("folder-gdrive", "folder-cloud", "user-identity")),
+                            ("Files", ("system-file-manager", "folder-open", "folder")),
                             ("Drive as folder", ("drive-harddisk", "folder-remote")),
+                            ("Share on network", ("network-workgroup", "folder-network", "network-server")),
                             ("Activity", ("view-statistics", "office-chart-line", "view-list-details")),
                             ("Settings", ("configure", "preferences-system"))]:
             QListWidgetItem(icon(*icons), text, self.nav)
@@ -155,6 +190,13 @@ class MainWindow(QMainWindow):
         engine.finished.connect(self._finished)
         engine.busy_changed.connect(lambda _b: self._update_status())
         QTimer(self, interval=30_000, timeout=self._refresh_cards).start()
+        self.updater.available.connect(self._update_available)
+        self.updater.status.connect(self._update_status_text)
+        self.updater.failed.connect(lambda m: (self._update_status_text(m), self.banner_btn.setEnabled(True),
+                                               self._toast("Update", m, True)))
+        self.updater.installed.connect(lambda _v: self._check_upgraded())
+        # after a package upgrade the old code keeps running; switch to the new one
+        QTimer(self, interval=60_000, timeout=self._check_upgraded).start()
 
     # ---- style ------------------------------------------------------------
     def apply_style(self):
@@ -205,6 +247,9 @@ class MainWindow(QMainWindow):
             c.toggle.connect(self.toggle_pair)
             c.open_local.connect(lambda pid: QDesktopServices.openUrl(
                 QUrl.fromLocalFile(self.store.pair(pid).local)))
+            c.archive.connect(lambda pid: ArchiveDialog(self.rc, self.engine, self.store.pair(pid),
+                                                        self.store.settings.keep_days, self).exec())
+            c.verify.connect(self.verify_pair)
             self.cards[pair.id] = c
             p.add_card(c)
             self._pair_changed(pair.id)
@@ -273,6 +318,12 @@ class MainWindow(QMainWindow):
         # finishing the file in flight and saving its listings, so no resync is needed.
         self.engine.stop(pid)
 
+    def verify_pair(self, pid):
+        if self.engine.is_running(pid):
+            QMessageBox.information(self, "Busy", "Wait for this folder to finish syncing, then verify it.")
+            return
+        VerifyDialog(self.rc, self.engine, self.store.pair(pid), self).exec()
+
     def repair_pair(self, pid):
         pair = self.store.pair(pid)
         if QMessageBox.question(self, "Repair sync",
@@ -288,9 +339,9 @@ class MainWindow(QMainWindow):
 
     # ---- accounts -----------------------------------------------------------
     def _build_accounts_page(self):
-        p = self.acct_page = Page("Accounts", "Google Drive accounts (and any other rclone remotes) on this computer.")
+        p = self.acct_page = Page("Accounts", "Cloud accounts on this computer: Google Drive and any other service rclone supports.")
         p.add_action("Refresh", ("view-refresh",), self.refresh_remotes)
-        p.add_action("Connect Google Drive", ("list-add",), self.connect_drive, primary=True)
+        p.add_action("Add account", ("list-add",), self.add_account, primary=True)
         e = EmptyState(("folder-gdrive", "folder-cloud"), "No accounts yet",
                        "Connect a Google account to start syncing.", "Connect Google Drive")
         e.button.clicked.connect(self.connect_drive)
@@ -299,10 +350,12 @@ class MainWindow(QMainWindow):
 
     def refresh_remotes(self, then=None):
         def ok(res):
-            self.remotes = {n: (v or {}).get("type", "?") for n, v in res.items()}
+            self.remote_cfg = {n: (v or {}) for n, v in res.items()}
+            self.remotes = {n: v.get("type", "?") for n, v in self.remote_cfg.items()}
             self.engine.remote_types = dict(self.remotes)
             self._rebuild_accounts()
             self._rebuild_pairs()
+            self.browser.set_accounts(sorted(self.remotes))
             if then:
                 then()
 
@@ -314,13 +367,53 @@ class MainWindow(QMainWindow):
         self.acct_cards.clear()
         p.stack.setCurrentIndex(0 if self.remotes else 1)
         for name, typ in sorted(self.remotes.items(), key=lambda kv: (kv[1] != "drive", kv[0])):
-            c = AccountCard(name, typ)
+            c = AccountCard(name, typ, self.remote_cfg.get(name))
             c.remove.connect(self.remove_remote)
-            c.browse.connect(lambda n: RemoteFolderDialog(self.rc, n, parent=self, title=f"Browse {n}").exec())
+            c.browse.connect(self.browse_account)
+            c.own_key.connect(self.own_key)
+            c.empty_trash.connect(self.empty_trash)
+            c.dedupe.connect(lambda n: DedupeDialog(self.rc, n, self).exec())
             self.acct_cards[name] = c
             p.add_card(c)
             self.rc.call("operations/about", {"fs": f"{name}:"},
                          lambda r, c=c: c.set_about(r), lambda e, c=c: c.set_about(None, e.splitlines()[0][:120]))
+
+    def browse_account(self, name):
+        self.browser.account.setCurrentIndex(max(0, self.browser.account.findData(name)))
+        self.nav.setCurrentRow(2)
+
+    def add_account(self):
+        pick = ProviderPicker(self)
+        if not pick.exec():
+            return
+        key, label, kind = pick.choice()
+        if kind == "drive":
+            return self.connect_drive()
+        if kind == "crypt":
+            d = CryptDialog(self.rc, self.remotes, self)
+        elif kind == "oauth":
+            d = OAuthAccountDialog(self.rc, key, label, set(self.remotes), self)
+        else:
+            d = FormAccountDialog(self.rc, key, label, set(self.remotes), self)
+        if d.exec():
+            self._toast(f"{label} connected", f"“{d.created}” is ready to use.")
+        self.refresh_remotes()
+
+    def own_key(self, name):
+        if ClientIdDialog(self.rc, name, self).exec():
+            self._toast("Google API key saved", f"“{name}” now uses your own key.")
+        self.refresh_remotes()
+
+    def empty_trash(self, name):
+        if QMessageBox.warning(self, "Empty trash",
+                               f"Permanently delete everything in the trash of “{name}”?\n\n"
+                               "This frees the storage it uses and cannot be undone.",
+                               QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel) \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.rc.call("operations/cleanup", {"fs": f"{name}:"},
+                     lambda _r: (self._toast("Trash emptied", name), self.refresh_remotes()),
+                     lambda e: self._toast("Could not empty the trash", e, True))
 
     def connect_drive(self):
         d = ConnectDriveDialog(self.rc, set(self.remotes), self)
@@ -340,6 +433,104 @@ class MainWindow(QMainWindow):
                 != QMessageBox.StandardButton.Yes:
             return
         self.rc.call("config/delete", {"name": name}, lambda _r: self.refresh_remotes())
+
+    # ---- files ---------------------------------------------------------------
+    def _build_files_page(self):
+        p = Page("Files", "Browse an account without syncing it: upload, download, rename, delete, share a link.")
+        self.browser = FileBrowser(self.rc)
+        self.browser.notify.connect(self._toast)
+        p.stack.addWidget(self.browser)
+        p.stack.setCurrentWidget(self.browser)
+        self.pages.addWidget(p)
+
+    # ---- network shares -------------------------------------------------------
+    def _build_shares_page(self):
+        p = self.share_page = Page("Share on network", "Let other devices at home read a cloud folder through this computer.")
+        p.add_action("Share a folder", ("list-add",), self.add_share, primary=True)
+        e = EmptyState(("network-workgroup", "folder-network", "network-server"), "Stream your cloud at home",
+                       "Share a cloud folder as a web page, a network folder, or a media server your TV can find. "
+                       "It runs while Rclone Desk is open.", "Share a folder")
+        e.button.clicked.connect(self.add_share)
+        p.stack.addWidget(e)
+        self.pages.addWidget(p)
+
+    def _rebuild_shares(self):
+        p = self.share_page
+        p.clear_body()
+        p.stack.setCurrentIndex(0 if self.store.shares else 1)
+        for sh in self.store.shares:
+            on = sh.id in self.share_ids
+            c = Card()
+            lay = QHBoxLayout(c)
+            lay.setContentsMargins(16, 12, 16, 12)
+            g = QLabel()
+            g.setPixmap(icon("network-workgroup", "folder-network", "network-server").pixmap(36, 36))
+            lay.addWidget(g)
+            v = QVBoxLayout()
+            t = QHBoxLayout()
+            t.addWidget(heading(sh.remote, 1.1))
+            t.addWidget(Badge(serve.KINDS[sh.kind][0], BLUE))
+            t.addWidget(Badge("Sharing" if on else "Stopped", GREEN if on else AMBER))
+            t.addStretch(1)
+            v.addLayout(t)
+            url = serve.share_url(sh)
+            addr = QLabel(f'<a href="{url}">{url}</a>' if url.startswith("http") else url)
+            addr.setOpenExternalLinks(True)
+            addr.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+            v.addWidget(addr)
+            v.addWidget(muted(("Password protected" if sh.user else "No password: anyone on your network can read it")
+                              + (" · starts with Rclone Desk" if sh.auto else "")))
+            lay.addLayout(v, 1)
+            tb = QPushButton(icon("media-playback-stop" if on else "media-playback-start"), "Stop" if on else "Start")
+            tb.clicked.connect(lambda _=False, sh=sh, on=on: self.stop_share(sh) if on else self.start_share(sh))
+            lay.addWidget(tb)
+            rm = QToolButton()
+            rm.setIcon(icon("edit-delete", "list-remove"))
+            rm.setAutoRaise(True)
+            rm.setToolTip("Remove this share")
+            rm.clicked.connect(lambda _=False, sh=sh: self.forget_share(sh))
+            lay.addWidget(rm)
+            p.add_card(c)
+
+    def add_share(self):
+        if not self.remotes:
+            self.add_account()
+            return
+        d = serve.ShareDialog(self.remotes, {s.port for s in self.store.shares}, self)
+        if d.exec():
+            self.store.shares.append(d.result_share)
+            self.store.save()
+            self.start_share(d.result_share)
+
+    def start_share(self, sh, quiet=False):
+        def ok(res):
+            self.share_ids[sh.id] = res.get("id", "")
+            log.info("share started: %s as %s on %s (id %s)", sh.remote, sh.kind, res.get("addr"), res.get("id"))
+            self._rebuild_shares()
+            if not quiet:
+                self._toast("Sharing started", serve.share_url(sh))
+
+        def err(e):
+            self._rebuild_shares()
+            self._toast(f"Could not share {sh.remote}", e, True)
+
+        self.rc.call("serve/start", serve.start_params(sh), ok, err)
+
+    def stop_share(self, sh, then=None):
+        sid = self.share_ids.pop(sh.id, None)
+        done = lambda *_: (self._rebuild_shares(), then() if then else None)   # noqa: E731
+        if sid:
+            self.rc.call("serve/stop", {"id": sid}, done, done)
+        else:
+            done()
+
+    def forget_share(self, sh):
+        def gone():
+            if sh in self.store.shares:
+                self.store.shares.remove(sh)
+                self.store.save()
+            self._rebuild_shares()
+        self.stop_share(sh, gone)
 
     # ---- mounts ------------------------------------------------------------
     def _build_mounts_page(self):
@@ -536,6 +727,15 @@ class MainWindow(QMainWindow):
         self.transfers.setRange(1, 32)
         self.transfers.setValue(s.transfers)
         f.addRow("Files at a time", self.transfers)
+        self.keep_days = QSpinBox()
+        self.keep_days.setRange(0, 3650)
+        self.keep_days.setSpecialValueText("forever")
+        self.keep_days.setSuffix(" days")
+        self.keep_days.setValue(s.keep_days)
+        f.addRow("Keep replaced and deleted files for", self.keep_days)
+        self.cb_updates = QCheckBox("Check for new versions of Rclone Desk when it starts")
+        self.cb_updates.setChecked(s.check_updates)
+        f.addRow(self.cb_updates)
         save = QPushButton(icon("document-save"), "Apply")
         save.clicked.connect(self._save_settings)
         f.addRow(save)
@@ -543,7 +743,15 @@ class MainWindow(QMainWindow):
         about = Card()
         al = QVBoxLayout(about)
         al.setContentsMargins(20, 16, 20, 16)
-        al.addWidget(heading(f"{paths.APP_NAME} {paths.VERSION}", 1.1))
+        ah = QHBoxLayout()
+        ah.addWidget(heading(f"{paths.APP_NAME} {paths.VERSION}", 1.1))
+        ah.addStretch(1)
+        chk = QPushButton(icon("system-software-update", "view-refresh"), "Check for updates")
+        chk.clicked.connect(lambda: (self.update_lbl.setText("Checking…"), self.updater.check(manual=True)))
+        ah.addWidget(chk)
+        al.addLayout(ah)
+        self.update_lbl = muted("")
+        al.addWidget(self.update_lbl)
         self.about_lbl = muted("")
         al.addWidget(self.about_lbl)
         links = QLabel('<a href="https://rclone.org/drive/">Google Drive guide</a> · '
@@ -569,6 +777,8 @@ class MainWindow(QMainWindow):
         s.notify = self.cb_notify.isChecked()
         s.bwlimit = self.bw.text().strip()
         s.transfers = self.transfers.value()
+        s.keep_days = self.keep_days.value()
+        s.check_updates = self.cb_updates.isChecked()
         self.store.save()
         self.apply_rclone_settings(announce=True)
 
@@ -578,6 +788,46 @@ class MainWindow(QMainWindow):
                      err=lambda e: self._toast("Bandwidth limit not valid", e, True))
         self.rc.call("options/set", {"main": {"Transfers": s.transfers}},
                      (lambda _r: self._toast("Settings applied", "")) if announce else None)
+
+    # ---- updates ---------------------------------------------------------------
+    def _update_available(self, version, _notes):
+        page = f'<a href="https://github.com/Joey-Magnus/rclone-desk/releases/tag/v{version}">Release notes</a>'
+        self.banner_lbl.setText(f"<b>Rclone Desk {version} is available.</b> You have {paths.VERSION}. {page}")
+        self.banner_btn.setText("Install" if self.updater.can_install() else "Download")
+        self.banner_btn.setEnabled(True)
+        self.banner.show()
+        self.update_lbl.setText(f"Version {version} is available.")
+        self._toast("Update available", f"Rclone Desk {version} is ready to install.")
+
+    def _install_update(self):
+        if not self.updater.can_install():
+            # not installed from the .deb, or no checksum to verify against
+            QDesktopServices.openUrl(QUrl("https://github.com/Joey-Magnus/rclone-desk/releases/latest"))
+            return
+        self.banner_btn.setEnabled(False)
+        self.updater.install()
+
+    def _update_status_text(self, text):
+        self.update_lbl.setText(text)
+        if self.banner.isVisible():
+            self.banner_lbl.setText(text)
+
+    def _check_upgraded(self):
+        """Restart into a newer version installed while this one was running."""
+        disk = installed_version()
+        if vtuple(disk) <= vtuple(paths.VERSION) or self.restart_requested:
+            return
+        if self.engine.running or self.browser.jobs or QApplication.activeModalWidget():
+            log.info("version %s is installed; restarting once idle", disk)
+            self.banner_lbl.setText(f"<b>Rclone Desk {disk} is installed.</b> It starts as soon as the current work finishes.")
+            self.banner_btn.hide()
+            self.banner.show()
+            return
+        log.info("version %s is installed (running %s): restarting", disk, paths.VERSION)
+        self.restart_requested = True
+        self.quitting = True
+        self.tray.hide()
+        QApplication.quit()
 
     # ---- status / tray -------------------------------------------------------
     def _build_tray(self):
@@ -658,6 +908,12 @@ class MainWindow(QMainWindow):
         for m in self.store.mounts:
             if m.auto:
                 self.mount(m, quiet=True)
+        self._rebuild_shares()
+        for sh in self.store.shares:
+            if sh.auto:
+                self.start_share(sh, quiet=True)
+        if self.store.settings.check_updates:
+            self.updater.start()
         self.engine.start()
         self.log_timer.start()
         self._poll_log()

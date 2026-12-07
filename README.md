@@ -1,26 +1,42 @@
 # Rclone Desk
 
-A Qt/KDE desktop app for **Google Drive sync on Linux**, powered by a bundled,
+A Qt/KDE desktop app for **Google Drive (and other cloud) sync on Linux**, powered by a bundled,
 source-built [rclone](https://github.com/rclone/rclone).
 
-- **Sync folders:** pair a local folder with a Drive folder:
+- **Sync folders:** pair a local folder with a cloud folder:
   - two-way sync (rclone `bisync`)
   - mirror to the cloud
   - mirror to this computer
   - backup that never deletes
 
   Each pair runs on its own schedule. Features include a preview (dry run), a
-  safety brake on mass deletes, conflict rules, ignore patterns and skipping
-  Google Docs.
-- **Accounts:** connect Google Drive with your browser (OAuth). You can choose a
-  shared drive, use your own API client ID, and see used and free storage.
-- **Drive as folder:** mount Drive with the VFS cache and browse it in Dolphin.
-  It can mount automatically at start.
+  safety brake on mass deletes, conflict rules, ignore patterns, a folder tree
+  to choose what syncs, and a checksum **verify** that changes nothing.
+- **Safety net:** files a sync replaces or deletes are kept (30 days by
+  default) and can be put back from "Replaced and deleted files".
+- **Accounts:** Google Drive, OneDrive, Dropbox, Box, pCloud, Nextcloud/WebDAV,
+  SFTP, S3-compatible storage and Backblaze B2, plus any other rclone remote.
+  - guided setup of **your own Google API key** (rclone's shared key is rate
+    limited from 1 April 2027)
+  - **encrypted folders** (rclone `crypt`): files are encrypted before upload
+  - used and free storage, empty trash, find duplicate names
+- **Files:** browse an account without syncing it: upload, download, rename,
+  delete and copy a share link.
+- **Google Docs:** skipped by default, or exported as Office files or PDF when
+  mirroring to this computer.
+- **Drive as folder:** mount an account with the VFS cache and browse it in
+  Dolphin. It can mount automatically at start.
+- **Share on network:** serve a cloud folder to other devices at home as a web
+  page, a WebDAV folder, or a DLNA media server.
 - **Activity:** live transfers with speed and progress, plus a history of what
-  happened.
+  happened and rclone's live log.
 - **Tray and background:** the app runs in the system tray and can start at
-  login. It also offers pause/resume, notifications, a bandwidth limit
-  (schedules supported) and a single-instance check.
+  login. It also offers pause/resume, notifications and a bandwidth limit
+  (schedules supported).
+- **Updates:** the app checks this repository's releases when it starts and
+  offers a one-click install (checksum verified, installed with `apt` after
+  the usual password prompt). A copy left running in the tray is replaced by
+  the new version automatically. The check can be turned off in Settings.
 
 It uses its own rclone (`/usr/lib/rclone-desk/rclone`), started as a private
 `rclone rcd` on 127.0.0.1 with a random password. It shares
@@ -33,7 +49,7 @@ It uses its own rclone (`/usr/lib/rclone-desk/rclone`), started as a private
 Download the `.deb` from [Releases](https://github.com/Joey-Magnus/rclone-desk/releases), then:
 
 ```bash
-sudo apt install ./rclone-desk_1.1.3_amd64.deb
+sudo apt install ./rclone-desk_1.2.0_amd64.deb
 ```
 
 If apt prints `Download is performed unsandboxed as root ... couldn't be accessed by

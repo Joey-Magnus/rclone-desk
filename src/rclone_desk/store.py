@@ -38,6 +38,9 @@ class Pair:
     # them (e.g. a name longer than the file system allows). Cleared when the
     # pair's folders change.
     skipped: list[str] = field(default_factory=list)
+    unselected: list[str] = field(default_factory=list)   # cloud folders left out of the sync
+    keep_versions: bool = True        # keep replaced/deleted files in the archive
+    gdocs: str = "skip"               # skip | office | pdf (export; "Mirror to computer" only)
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     initialised: bool = False         # bisync needs one --resync run first
     last_run: float = 0.0
@@ -57,6 +60,18 @@ class Mount:
 
 
 @dataclass
+class Share:
+    """A cloud folder served on the local network."""
+    remote: str
+    kind: str = "http"                # http | webdav | dlna
+    port: int = 8080
+    user: str = ""
+    password: str = ""
+    auto: bool = False
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+
+
+@dataclass
 class Settings:
     start_minimized: bool = False
     close_to_tray: bool = True
@@ -64,12 +79,15 @@ class Settings:
     bwlimit: str = ""                 # e.g. "4M" or "08:00,1M 19:00,off"
     transfers: int = 4
     paused: bool = False
+    check_updates: bool = True
+    keep_days: int = 30               # how long archived files are kept; 0 = forever
 
 
 class Store:
     def __init__(self):
         self.pairs: list[Pair] = []
         self.mounts: list[Mount] = []
+        self.shares: list[Share] = []
         self.settings = Settings()
         self.load()
 
@@ -81,6 +99,8 @@ class Store:
             known = Pair.__dataclass_fields__
             self.pairs = [Pair(**{k: v for k, v in p.items() if k in known}) for p in raw.get("pairs", [])]
             self.mounts = [Mount(**m) for m in raw.get("mounts", [])]
+            self.shares = [Share(**{k: v for k, v in m.items() if k in Share.__dataclass_fields__})
+                           for m in raw.get("shares", [])]
             s = raw.get("settings", {})
             self.settings = Settings(**{k: v for k, v in s.items() if k in Settings.__dataclass_fields__})
         except Exception:
@@ -91,10 +111,12 @@ class Store:
         data = {
             "pairs": [asdict(p) for p in self.pairs],
             "mounts": [asdict(m) for m in self.mounts],
+            "shares": [asdict(m) for m in self.shares],
             "settings": asdict(self.settings),
         }
         tmp = paths.STATE_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2))
+        os.chmod(tmp, 0o600)          # may hold a network-share password
         os.replace(tmp, paths.STATE_FILE)
 
     def pair(self, pid: str) -> Pair | None:

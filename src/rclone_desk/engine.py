@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -23,6 +24,9 @@ MAX_PARALLEL = 2
 # "<path>: Failed to copy: open /local/...: file name too long" and similar
 # errors for names the local file system can't hold (Linux: 255 bytes).
 TOO_LONG_RE = re.compile(r" ERROR : (.+): Failed to [^:]*: (?:open|mkdir|rename|stat|lstat) (/.*): file name too long\s*$")
+STAMP = "%Y-%m-%d_%H%M%S"     # archive folder per run; sorts by time
+# Google Docs export formats per pair setting
+EXPORTS = {"office": "docx,xlsx,pptx,svg", "pdf": "pdf"}
 GLOB_CHARS = re.compile(r"([\\*?\[\]{}])")
 
 
@@ -104,12 +108,61 @@ class SyncEngine(QObject):
         getattr(log, "error" if level == "error" else "info")("[%s] %s", ev.pair, text)
         self.log_event.emit(ev)
 
-    def remote_spec(self, pair: Pair) -> str:
-        """Add backend flags via an rclone connection string, e.g. gdrive,skip_gdocs=true:Docs."""
-        name, _, path = pair.remote.partition(":")
-        if pair.skip_gdocs and self.remote_types.get(name) == "drive":
-            return f"{name},skip_gdocs=true:{path}"
-        return pair.remote
+    def remote_spec(self, pair: Pair, path: str | None = None) -> str:
+        """Add backend flags via an rclone connection string, e.g. gdrive,skip_gdocs=true:Docs.
+
+        `path` swaps in another path on the same remote, with the same flags.
+        """
+        name, _, own = pair.remote.partition(":")
+        path = own if path is None else path
+        if self.remote_types.get(name) == "drive":
+            fmt = EXPORTS.get(pair.gdocs) if pair.mode == "download" else None
+            if fmt:
+                return f"{name},export_formats='{fmt}':{path}"
+            if pair.skip_gdocs or pair.gdocs == "skip":
+                return f"{name},skip_gdocs=true:{path}"
+        return f"{name}:{path}"
+
+    # ---- archive of replaced and deleted files ------------------------------
+    def local_archive(self, pair: Pair) -> str:
+        return str(paths.ARCHIVE_DIR / pair.id)
+
+    def cloud_archive(self, pair: Pair) -> str:
+        """Path of the pair's archive on its cloud account (no remote name)."""
+        return f"{paths.CLOUD_ARCHIVE}/{pair.id}"
+
+    def rules(self, pair: Pair) -> list[str]:
+        """Every exclude rule for a run: the user's, automatic skips, unticked folders."""
+        rules = list(pair.excludes) + [r for p in pair.skipped for r in exclude_rule(p)]
+        rules += [exclude_rule(p)[1] for p in pair.unselected]
+        rules.append(f"/{paths.CLOUD_ARCHIVE}/**")    # the archive itself is never synced
+        return rules
+
+    def _prune_archive(self, pair: Pair):
+        days = self.store.settings.keep_days
+        if days <= 0:
+            return
+        cutoff = time.strftime(STAMP, time.localtime(time.time() - days * 86400))
+        root = self.local_archive(pair)
+        try:
+            for d in os.listdir(root):
+                if d < cutoff:
+                    shutil.rmtree(os.path.join(root, d))
+                    log.info("[%s] archive: removed local %s (older than %d days)", pair.name, d, days)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log.error("[%s] archive: could not prune %s: %s", pair.name, root, e)
+        name = pair.remote.partition(":")[0]
+
+        def listed(res):
+            for e in res.get("list") or []:
+                if e.get("IsDir") and e["Name"] < cutoff:
+                    log.info("[%s] archive: removing cloud %s (older than %d days)", pair.name, e["Name"], days)
+                    self.rc.call("operations/purge", {"fs": f"{name}:", "remote": e["Path"]})
+
+        # quiet: the folder does not exist until something has been archived
+        self.rc.call("operations/list", {"fs": f"{name}:", "remote": self.cloud_archive(pair)}, listed, quiet=True)
 
     def is_running(self, pid: str) -> bool:
         return pid in self.running or any(q[0] == pid for q in self.queue)
@@ -161,9 +214,7 @@ class SyncEngine(QObject):
         method, params = self._job(pair, resync, dry, force)
         group = f"pair-{pair.id}-{int(time.time() * 1000)}"   # fresh stats per run
         params.update({"_async": True, "_group": group})
-        rules = list(pair.excludes) + [r for p in pair.skipped for r in exclude_rule(p)]
-        if rules:
-            params["_filter"] = {"ExcludeRule": rules}
+        params["_filter"] = {"ExcludeRule": self.rules(pair)}
         try:
             log_offset = os.path.getsize(paths.RCLONE_LOG)
         except OSError:
@@ -188,6 +239,10 @@ class SyncEngine(QObject):
 
     def _job(self, pair: Pair, resync: bool, dry: bool, force: bool) -> tuple[str, dict]:
         local, remote = pair.local, self.remote_spec(pair)
+        keep = pair.keep_versions and not dry
+        stamp = time.strftime(STAMP)
+        arch_local = f"{self.local_archive(pair)}/{stamp}"
+        arch_cloud = self.remote_spec(pair, f"{self.cloud_archive(pair)}/{stamp}")
         if pair.mode == "bisync":
             do_resync = resync or not pair.initialised
             p = {
@@ -208,12 +263,16 @@ class SyncEngine(QObject):
                 p["resyncMode"] = "newer"
             if force:
                 p["force"] = True
+            if keep:
+                p["backupDir1"], p["backupDir2"] = arch_local, arch_cloud
             return "sync/bisync", p
         src, dst = (remote, local) if pair.mode == "download" else (local, remote)
         method = "sync/copy" if pair.mode == "backup" else "sync/sync"
         p = {"srcFs": src, "dstFs": dst, "createEmptySrcDirs": True}
         if dry:
             p["_config"] = {"DryRun": True}
+        elif keep:
+            p["_config"] = {"BackupDir": arch_local if pair.mode == "download" else arch_cloud}
         return method, p
 
     def stop(self, pid: str):
@@ -290,6 +349,8 @@ class SyncEngine(QObject):
                 msg = f"Up to date · {n} transferred" + (f", {dels} deleted" if dels else "") + skip_note
                 if pair.mode == "bisync":
                     pair.initialised = True
+                if pair.keep_versions:
+                    self._prune_archive(pair)
             self._finish(pair, True, msg, record=not r.dry, changed=n + dels)
         else:
             err = (st.get("error") or "failed").strip()

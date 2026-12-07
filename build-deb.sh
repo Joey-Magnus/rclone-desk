@@ -96,7 +96,7 @@ Priority: optional
 Architecture: $ARCH
 Installed-Size: $SIZE
 Depends: python3 (>= 3.10), python3-pyqt6, qt6-svg-plugins, ca-certificates
-Recommends: fuse3, xdg-utils, breeze-icon-theme
+Recommends: fuse3, xdg-utils, breeze-icon-theme, pkexec | policykit-1
 Maintainer: Rclone Desk builders <noreply@localhost>
 Homepage: https://rclone.org/
 Description: Google Drive sync for the Linux desktop, powered by rclone

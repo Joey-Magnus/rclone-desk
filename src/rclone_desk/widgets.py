@@ -92,6 +92,8 @@ class PairCard(Card):
     remove = pyqtSignal(str)
     toggle = pyqtSignal(str)
     open_local = pyqtSignal(str)
+    archive = pyqtSignal(str)
+    verify = pyqtSignal(str)
 
     def __init__(self, pair: Pair, parent=None):
         super().__init__(parent)
@@ -142,6 +144,8 @@ class PairCard(Card):
         self.a_prev = self.menu.addAction(icon("view-preview", "document-preview"), "Preview changes (dry run)", lambda: self.preview.emit(self.pid))
         self.a_edit = self.menu.addAction(icon("document-edit", "configure"), "Edit…", lambda: self.edit.emit(self.pid))
         self.a_pause = self.menu.addAction("", lambda: self.toggle.emit(self.pid))
+        self.menu.addAction(icon("edit-undo", "document-revert"), "Replaced and deleted files…", lambda: self.archive.emit(self.pid))
+        self.menu.addAction(icon("dialog-ok-apply", "emblem-checked"), "Verify both sides match…", lambda: self.verify.emit(self.pid))
         self.a_repair = self.menu.addAction(icon("tools-wizard", "run-build"), "Repair (fresh resync)", lambda: self.repair.emit(self.pid))
         self.menu.addSeparator()
         self.menu.addAction(icon("list-remove", "edit-delete"), "Remove pair (keeps files)", lambda: self.remove.emit(self.pid))
@@ -211,23 +215,41 @@ class PairCard(Card):
         self.detail.setText(" · ".join(b for b in bits if b))
 
 
+TYPE_LABELS = {"drive": "Google Drive", "onedrive": "OneDrive", "dropbox": "Dropbox", "box": "Box",
+               "pcloud": "pCloud", "webdav": "WebDAV", "sftp": "SFTP", "s3": "S3", "b2": "Backblaze B2",
+               "crypt": "Encrypted", "alias": "Alias", "memory": "Memory"}
+TYPE_ICONS = {"drive": ("folder-gdrive", "google-drive"), "onedrive": ("folder-onedrive",),
+              "dropbox": ("folder-dropbox",), "crypt": ("folder-locked", "document-encrypt"),
+              "sftp": ("folder-remote", "network-server"), "webdav": ("folder-nextcloud", "folder-remote")}
+
+
 class AccountCard(Card):
     remove = pyqtSignal(str)
     browse = pyqtSignal(str)
+    own_key = pyqtSignal(str)
+    empty_trash = pyqtSignal(str)
+    dedupe = pyqtSignal(str)
 
-    def __init__(self, name: str, rtype: str, parent=None):
+    def __init__(self, name: str, rtype: str, cfg: dict | None = None, parent=None):
         super().__init__(parent)
         self.name = name
+        cfg = cfg or {}
         lay = QHBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(14)
         g = QLabel()
-        g.setPixmap(icon("folder-gdrive", "google-drive", "folder-cloud", "folder-remote", "network-server").pixmap(40, 40))
+        g.setPixmap(icon(*TYPE_ICONS.get(rtype, ()), "folder-cloud", "folder-remote", "network-server").pixmap(40, 40))
         lay.addWidget(g, 0, Qt.AlignmentFlag.AlignTop)
         mid = QVBoxLayout()
         top = QHBoxLayout()
         top.addWidget(heading(name, 1.15))
-        top.addWidget(Badge("Google Drive" if rtype == "drive" else rtype, GREEN if rtype == "drive" else BLUE))
+        top.addWidget(Badge(TYPE_LABELS.get(rtype, rtype), GREEN if rtype == "drive" else BLUE))
+        shared_key = rtype == "drive" and not cfg.get("client_id")
+        if shared_key:
+            warn = Badge("Shared Google key", AMBER)
+            warn.setToolTip("This account uses the API key all rclone users share. Google will rate-limit it "
+                            "heavily from 1 April 2027. Use “Use my own key” to avoid slow syncs.")
+            top.addWidget(warn)
         top.addStretch(1)
         mid.addLayout(top)
         self.bar = QProgressBar()
@@ -237,16 +259,29 @@ class AccountCard(Card):
         mid.addWidget(self.bar)
         self.usage = muted("Checking storage…")
         mid.addWidget(self.usage)
+        if rtype == "crypt":
+            mid.addWidget(muted(f"Encrypted files are stored in {cfg.get('remote', '?')}"))
         lay.addLayout(mid, 1)
+        if shared_key:
+            k = QPushButton(icon("dialog-password", "password-show-on"), "Use my own key")
+            k.clicked.connect(lambda: self.own_key.emit(name))
+            lay.addWidget(k)
         b = QPushButton(icon("folder-open"), "Browse")
         b.clicked.connect(lambda: self.browse.emit(name))
         lay.addWidget(b)
-        r = QToolButton()
-        r.setIcon(icon("edit-delete", "list-remove"))
-        r.setToolTip("Disconnect this account")
-        r.setAutoRaise(True)
-        r.clicked.connect(lambda: self.remove.emit(name))
-        lay.addWidget(r)
+        more = QToolButton()
+        more.setIcon(icon("overflow-menu", "application-menu", "open-menu"))
+        more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        more.setAutoRaise(True)
+        m = QMenu(self)
+        if rtype == "drive":
+            m.addAction(icon("dialog-password"), "Use my own Google API key…", lambda: self.own_key.emit(name))
+            m.addAction(icon("edit-find", "edit-copy"), "Find duplicate names…", lambda: self.dedupe.emit(name))
+        m.addAction(icon("trash-empty", "edit-delete"), "Empty this account's trash…", lambda: self.empty_trash.emit(name))
+        m.addSeparator()
+        m.addAction(icon("list-remove", "edit-delete"), "Disconnect this account", lambda: self.remove.emit(name))
+        more.setMenu(m)
+        lay.addWidget(more)
 
     def set_about(self, about: dict | None, err: str = ""):
         if about is None:
@@ -312,6 +347,7 @@ def stylesheet(pal: QPalette) -> str:
     return f"""
     #card {{ background:{card.name()}; border:1px solid {QColor(border).name(QColor.NameFormat.HexArgb)}; border-radius:12px; }}
     #card:hover {{ border-color:{hl.name()}; }}
+    #banner {{ background:rgba({hl.red()},{hl.green()},{hl.blue()},50); border-bottom:1px solid {hl.name()}; }}
     #sidebar {{ background:{side.name()}; border:none; padding:8px 6px; }}
     #sidebar::item {{ border-radius:8px; padding:9px 10px; margin:2px 0; }}
     #sidebar::item:selected {{ background:{hl.name()}; color:{pal.color(QPalette.ColorRole.HighlightedText).name()}; }}

@@ -31,6 +31,50 @@ def setup_logging(debug: bool):
     sys.excepthook = hook
 
 
+def _hand_over_to_running(key: str, log) -> bool:
+    """True if another instance is running and should keep the job."""
+    import socket as pysocket
+    import struct
+    import time
+
+    from .updater import vtuple
+
+    sock = QLocalSocket()
+    sock.connectToServer(key)
+    if not sock.waitForConnected(300):
+        return False
+    theirs = ""
+    if sock.waitForReadyRead(700):        # 1.2+ announces its version; older ones say nothing
+        theirs = bytes(sock.readAll()).decode(errors="replace").strip()
+    if theirs and vtuple(theirs) >= vtuple(paths.VERSION):
+        log.info("already running (%s); asked it to show itself", theirs)
+        return True
+    # Older instance: find its pid from the socket and ask it to quit.
+    try:
+        s = pysocket.socket(fileno=os.dup(int(sock.socketDescriptor())))
+        pid, _uid, _gid = struct.unpack("3i", s.getsockopt(pysocket.SOL_SOCKET, pysocket.SO_PEERCRED, 12))
+        s.close()
+    except OSError as e:
+        log.error("older instance (%s) is running but its pid could not be read: %s", theirs or "pre-1.2", e)
+        return True
+    sock.disconnectFromServer()
+    log.info("replacing older running instance %s (pid %d) with %s", theirs or "pre-1.2", pid, paths.VERSION)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as e:
+        log.error("could not stop pid %d: %s", pid, e)
+        return True
+    deadline = time.time() + 25           # it stops rclone first, which may take 15 s
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        time.sleep(0.2)
+    log.error("older instance pid %d did not exit within 25 s; leaving it running", pid)
+    return True
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog=paths.APP_ID, description="Google Drive sync for the desktop, powered by rclone")
     ap.add_argument("--minimized", action="store_true", help="start hidden in the tray")
@@ -54,15 +98,11 @@ def main(argv=None):
         QIcon.setThemeSearchPaths(QIcon.themeSearchPaths() + [d for d in extra if os.path.isdir(d)])
         QIcon.setThemeName("breeze")
 
-    # single instance: a second launch just raises the first window
-    key = f"{paths.APP_ID}-{os.getuid()}"
-    sock = QLocalSocket()
-    sock.connectToServer(key)
-    if sock.waitForConnected(300):
-        sock.write(b"show")
-        sock.flush()
-        sock.waitForBytesWritten(300)
-        log.info("already running; asked it to show itself")
+    # single instance: a second launch raises the first window, unless that
+    # one is an older version left running in the tray after an upgrade, in
+    # which case it is asked to quit and this one takes over.
+    key = f"{paths.APP_ID}-{os.getuid()}" + os.environ.get("RCLONE_DESK_INSTANCE", "")   # suffix: tests only
+    if _hand_over_to_running(key, log):
         return 0
     QLocalServer.removeServer(key)
     server = QLocalServer()
@@ -77,7 +117,17 @@ def main(argv=None):
     rc = RcClient()
     engine = SyncEngine(rc, store)
     win = MainWindow(rc, store, engine)
-    server.newConnection.connect(lambda: (server.nextPendingConnection(), win.show_front()))
+
+    def greet():
+        c = server.nextPendingConnection()
+        if c:
+            # tell the caller our version; it decides whether to replace us
+            c.write(f"{paths.VERSION}\n".encode())
+            c.flush()
+            c.disconnected.connect(c.deleteLater)
+        win.show_front()
+
+    server.newConnection.connect(greet)
 
     rc.ready.connect(win.on_ready)
 
@@ -96,7 +146,16 @@ def main(argv=None):
     if not (args.minimized or store.settings.start_minimized):
         win.show()
     rc.start()
-    return app.exec()
+    code = app.exec()
+    if getattr(win, "restart_requested", False):
+        # a newer version was installed while we were running: start it
+        server.close()
+        argv = [a for a in sys.orig_argv if a != "--minimized"]
+        if not win.isVisible():
+            argv.append("--minimized")
+        log.info("restarting into the installed version: %s", argv[0])
+        os.execv(argv[0], argv)
+    return code
 
 
 if __name__ == "__main__":
