@@ -34,6 +34,10 @@ class Pair:
     conflict: str = "newer"           # bisync --conflict-resolve
     max_delete: int = 50              # percent safety brake
     excludes: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDES))
+    # Cloud paths skipped automatically because this computer can't store
+    # them (e.g. a name longer than the file system allows). Cleared when the
+    # pair's folders change.
+    skipped: list[str] = field(default_factory=list)
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     initialised: bool = False         # bisync needs one --resync run first
     last_run: float = 0.0

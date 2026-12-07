@@ -3,7 +3,7 @@ from pathlib import Path
 
 APP_ID = "rclone-desk"
 APP_NAME = "Rclone Desk"
-VERSION = "1.1.2"
+VERSION = "1.1.3"
 
 _xdg_config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
 _xdg_cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))

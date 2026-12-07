@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from collections import deque
 from dataclasses import dataclass
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
+from . import paths
 from .rc import RcClient
 from .store import Pair, Store
 
@@ -17,6 +19,40 @@ log = logging.getLogger("rclone-desk.engine")
 # The bundled rclone captures bisync output per job (see patches/), so
 # jobs can safely run side by side.
 MAX_PARALLEL = 2
+
+# "<path>: Failed to copy: open /local/...: file name too long" and similar
+# errors for names the local file system can't hold (Linux: 255 bytes).
+TOO_LONG_RE = re.compile(r" ERROR : (.+): Failed to [^:]*: (?:open|mkdir|rename|stat|lstat) (/.*): file name too long\s*$")
+GLOB_CHARS = re.compile(r"([\\*?\[\]{}])")
+
+
+def exclude_rule(path: str) -> list[str]:
+    """Filter rules matching exactly this path (and its contents, if a folder)."""
+    esc = "/" + GLOB_CHARS.sub(r"\\\1", path.strip("/"))
+    return [esc, esc + "/**"]
+
+
+def find_too_long(log_path, offset: int, local_root: str) -> list[str]:
+    """Paths (relative to the pair) that failed because their name is too long.
+
+    Reads the whole log written since `offset`, with no line cap, and keeps
+    only errors whose local path lies inside this pair's folder, so a pair
+    running in parallel can't add skips to another.
+    """
+    root = local_root.rstrip("/") + "/"
+    found: list[str] = []
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(offset)
+            for raw in f:
+                if b"file name too long" not in raw:
+                    continue
+                m = TOO_LONG_RE.search(raw.decode("utf-8", "replace"))
+                if m and m.group(2).startswith(root) and m.group(1) not in found:
+                    found.append(m.group(1))
+    except OSError as e:
+        log.warning("could not read %s for skipped files: %s", log_path, e)
+    return found
 
 
 @dataclass
@@ -28,6 +64,7 @@ class Running:
     dry: bool
     stats: dict
     group: str
+    log_offset: int = 0
 
 
 @dataclass
@@ -124,14 +161,20 @@ class SyncEngine(QObject):
         method, params = self._job(pair, resync, dry, force)
         group = f"pair-{pair.id}-{int(time.time() * 1000)}"   # fresh stats per run
         params.update({"_async": True, "_group": group})
-        if pair.excludes:
-            params["_filter"] = {"ExcludeRule": pair.excludes}
+        rules = list(pair.excludes) + [r for p in pair.skipped for r in exclude_rule(p)]
+        if rules:
+            params["_filter"] = {"ExcludeRule": rules}
+        try:
+            log_offset = os.path.getsize(paths.RCLONE_LOG)
+        except OSError:
+            log_offset = 0
         verb = "Previewing" if dry else ("First sync (resync)" if resync or (pair.mode == "bisync" and not pair.initialised) else "Syncing")
         self._emit(pair, f"{verb}: {pair.local} ⇄ {pair.remote}")
 
         def ok(res):
             jid = int(res["jobid"])
-            self.running[pair.id] = Running(pair.id, jid, time.time(), params.get("resync", False), dry, {}, group)
+            self.running[pair.id] = Running(pair.id, jid, time.time(), params.get("resync", False), dry, {}, group,
+                                            log_offset)
             if not self.poll_timer.isActive():
                 self.poll_timer.start()
                 self.busy_changed.emit(True)
@@ -226,11 +269,25 @@ class SyncEngine(QObject):
         if r.dry and "copied1to2" in out:
             # bisync reports what it would copy each way (patched rclone)
             n = out.get("copied1to2", 0) + out.get("copied2to1", 0)
+        too_long = [p for p in find_too_long(paths.RCLONE_LOG, r.log_offset, pair.local) if p not in pair.skipped]
+        if too_long and not r.dry:
+            pair.skipped.extend(too_long)
+            self.store.save()
+            for p in too_long:
+                self._emit(pair, f"Skipping “{p}”: its name is too long for this computer's file system. "
+                                 "It stays in Drive; rename it there to sync it.", "warn")
+        skip_note = f" · {len(pair.skipped)} skipped (name too long)" if pair.skipped else ""
+        if not st.get("success") and too_long and not r.dry:
+            # Each retry needs new skips, so this ends once no new names fail.
+            self._emit(pair, f"Retrying without {len(too_long)} file(s) that can't be stored here")
+            self._next()
+            self.run(pid, resync=r.resync)
+            return
         if st.get("success"):
             if r.dry:
                 msg = f"Preview: {n} file(s) would transfer, {dels} would be deleted"
             else:
-                msg = f"Up to date · {n} transferred" + (f", {dels} deleted" if dels else "")
+                msg = f"Up to date · {n} transferred" + (f", {dels} deleted" if dels else "") + skip_note
                 if pair.mode == "bisync":
                     pair.initialised = True
             self._finish(pair, True, msg, record=not r.dry, changed=n + dels)

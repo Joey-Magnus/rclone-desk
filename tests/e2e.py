@@ -231,6 +231,25 @@ store.pairs.append(bad)
 ok, msg = run(bad)
 check(not ok and "does not exist" in msg, "missing local folder reported, not crashed")
 
+# ---- cloud names too long for this computer ----------------------------------
+# A Drive file name over 255 bytes can't exist on Linux; bisync used to abort
+# the whole first sync on it. The app should skip it, say so, and finish.
+r = call(rc, "config/create", {"name": "mem", "type": "memory", "parameters": {}})
+eng.remote_types["mem"] = "memory"
+write(f"{T}/seed/ok.txt", "fine")
+long_name = "content:／／shot[1]*" + "／" * 70 + "k" * 60 + ".png"   # > 255 bytes, with glob chars
+for dst in ("ln/ok.txt", f"ln/{long_name}", f"ln/sub/{long_name}"):
+    call(rc, "operations/copyfile", {"srcFs": f"{T}/seed", "srcRemote": "ok.txt", "dstFs": "mem:", "dstRemote": dst})
+os.makedirs(f"{T}/ln")
+ln = Pair(name="longnames", local=f"{T}/ln", remote="mem:ln", mode="bisync", interval_min=0)
+store.pairs.append(ln)
+ok, msg = run(ln)
+check(ok and ln.initialised and os.path.exists(f"{T}/ln/ok.txt"), f"too-long cloud names skipped, sync completes: {msg}")
+check(sorted(ln.skipped) == sorted([long_name, f"sub/{long_name}"]) and "2 skipped" in ln.last_msg,
+      f"skipped names recorded and reported: {ln.skipped}")
+ok, msg = run(ln)
+check(ok and "2 skipped" in ln.last_msg, f"next run stays clean with the skips: {msg}")
+
 # ---- scheduler -------------------------------------------------------------
 sch = Pair(name="sched", local=up_l, remote="cloud:sched", mode="backup", interval_min=1)
 store.pairs.append(sch)

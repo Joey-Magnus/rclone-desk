@@ -356,6 +356,13 @@ class PairDialog(QDialog):
         self.excludes.setPlaceholderText("one pattern per line, e.g. *.iso or node_modules/**")
         self.excludes.setMaximumHeight(90)
         al.addRow("Ignore files matching", self.excludes)
+        self.skipped = muted()
+        self.skipped.setVisible(bool(pair and pair.skipped))
+        if pair and pair.skipped:
+            self.skipped.setText(f"{len(pair.skipped)} file(s) in Drive are skipped because their names are too long "
+                                 "for this computer. Rename them in Drive to sync them.")
+            self.skipped.setToolTip("\n".join(pair.skipped))
+        al.addRow(self.skipped)
         lay.addWidget(adv)
         self.adv = adv
 
@@ -428,6 +435,7 @@ class PairDialog(QDialog):
         p.excludes = [ln.strip() for ln in self.excludes.toPlainText().splitlines() if ln.strip()]
         if changed_ends:
             p.initialised = False      # new endpoints → bisync must resync first
+            p.skipped = []
             p.last_ok = None
         self.result_pair = p
         self.accept()
