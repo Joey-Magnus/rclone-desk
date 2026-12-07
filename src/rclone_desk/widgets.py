@@ -281,8 +281,15 @@ class EmptyState(QWidget):
         lay.addWidget(t)
         m = muted(text)
         m.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # A word-wrapped label added with an alignment flag gets its height
+        # computed for the wrong width and clips its last lines; give it a
+        # row of its own with stretches either side instead.
         m.setMaximumWidth(480)
-        lay.addWidget(m, 0, Qt.AlignmentFlag.AlignHCenter)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(m, 4)
+        row.addStretch(1)
+        lay.addLayout(row)
         self.button = QPushButton(button_text)
         self.button.setDefault(True)
         self.button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
