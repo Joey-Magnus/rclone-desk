@@ -33,7 +33,7 @@ It uses its own rclone (`/usr/lib/rclone-desk/rclone`), started as a private
 Download the `.deb` from [Releases](https://github.com/Joey-Magnus/rclone-desk/releases), then:
 
 ```bash
-sudo apt install ./rclone-desk_1.1.0_amd64.deb
+sudo apt install ./rclone-desk_1.1.1_amd64.deb
 ```
 
 If apt prints `Download is performed unsandboxed as root ... couldn't be accessed by
@@ -70,12 +70,17 @@ ready branch for the bigger changes, as rclone's contributing guide asks.
 | drive: fix changes missed after a failed change-notify poll (mounts went stale) | [PR #10552](https://github.com/rclone/rclone/pull/10552) |
 | rc: return the `progress` field documented for `job/status` | [PR #10553](https://github.com/rclone/rclone/pull/10553) |
 | drive: don't retry the whole sync when the drive is full | [PR #10554](https://github.com/rclone/rclone/pull/10554) |
-| drive: resume uploads from the offset the server committed (HTTP 308 `Range`) | [issue #10555](https://github.com/rclone/rclone/issues/10555) |
+| drive: resume uploads from the offset the server committed (HTTP 308 `Range`) | [issue #10555](https://github.com/rclone/rclone/issues/10555), [PR #10563](https://github.com/rclone/rclone/pull/10563) |
 | bisync: stop `sync/bisync` over rc taking over the process log (broke concurrent jobs, hid live logs) | [issue #10556](https://github.com/rclone/rclone/issues/10556) |
-| rc: `core/log` to read recent log lines while jobs run | [issue #10557](https://github.com/rclone/rclone/issues/10557) |
+| rc: `core/log` to read recent log lines while jobs run | [issue #10557](https://github.com/rclone/rclone/issues/10557), [PR #10564](https://github.com/rclone/rclone/pull/10564) |
 | bisync: stopping a job with `job/stop` shuts down gracefully, so no `--resync` is needed | [issue #10558](https://github.com/rclone/rclone/issues/10558) |
 | bisync: atomic lock files; locks left by dead processes are cleared | [issue #10559](https://github.com/rclone/rclone/issues/10559) |
 | bisync: `needsResync`, `retryable` and copy counts in rc results; documented that `resyncMode` implies resync | [issue #10560](https://github.com/rclone/rclone/issues/10560) |
+
+PRs #10563 and #10564 are by Saurabh Bhoir. They build on the issue
+branches and fix two bugs in them: a chunk could be skipped after repeated
+partial commits, and `core/log` could panic when `since` was past the newest
+line. Both fixes are included in the bundled rclone since 1.1.1.
 
 How they were tested:
 

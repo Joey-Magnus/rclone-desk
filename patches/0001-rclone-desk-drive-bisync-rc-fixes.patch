@@ -1,42 +1,46 @@
-From 90f70de939fe034f594f1ea2879b8a4117dbfff1 Mon Sep 17 00:00:00 2001
+From dee8ad7f8108b948f48f6baca2f3a21eb09490b8 Mon Sep 17 00:00:00 2001
 From: Joey Magnus <22943903+Joey-Magnus@users.noreply.github.com>
-Date: Sun, 6 Dec 2026 06:20:09 -0500
+Date: Mon, 7 Dec 2026 08:50:42 -0500
 Subject: [PATCH] rclone-desk: Drive, bisync and rc fixes used by Rclone Desk
 
 Upstream status (rclone/rclone):
 - drive: fix changes missed after a failed change notify poll (PR #10552)
 - rc: return the progress field documented for job/status (PR #10553)
 - drive: don't retry the whole sync when the storage quota is exceeded (PR #10554)
-- drive: resume uploads from the offset the server committed (issue #10555)
+- drive: resume uploads from the offset the server committed (issue #10555, PR #10563)
 - bisync: stop sync/bisync over rc taking over the process log output (issue #10556)
-- rc: add core/log to read recent log lines (issue #10557)
+- rc: add core/log to read recent log lines (issue #10557, PR #10564)
 - bisync: shut down gracefully when stopped over rc (issue #10558)
 - bisync: atomic lock files, clear locks left by dead processes (issue #10559)
 - bisync: report needsResync, retryable and copy counts (issue #10560)
 
+Includes Saurabh Bhoir's follow-up fixes from #10563 (partial-commit chunk
+advance) and #10564 (core/log since overflow), and the extra tests asked
+for in review of #10552-10554.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  backend/drive/drive.go                |  10 +-
- backend/drive/drive_internal_test.go  |  16 ++++
- backend/drive/retry_internal_test.go  |  19 ++++
- backend/drive/upload.go               |  67 +++++++++++++
- backend/drive/upload_internal_test.go |  76 +++++++++++++++
- cmd/bisync/bilib/output.go            |  47 ++++++++++
- cmd/bisync/bilib/output_test.go       |  47 ++++++++++
- cmd/bisync/help.go                    |  12 +++
- cmd/bisync/lockfile.go                | 130 ++++++++++++++++++++++----
- cmd/bisync/lockfile_other.go          |  11 +++
- cmd/bisync/lockfile_test.go           |  48 ++++++++++
- cmd/bisync/lockfile_unix.go           |  14 +++
- cmd/bisync/operations.go              | 120 +++++++++++++++++-------
- cmd/bisync/rc.go                      |  27 +++---
- fs/log/rclog.go                       |  89 ++++++++++++++++++
- fs/log/rclog_test.go                  |  37 ++++++++
- fs/log/slog.go                        |  27 ++++++
- fs/log/slog_test.go                   |  14 +++
- fs/rc/jobs/job.go                     |   7 ++
- fs/rc/jobs/job_test.go                |   3 +
- 20 files changed, 759 insertions(+), 62 deletions(-)
+ backend/drive/drive_internal_test.go  |  35 +++++
+ backend/drive/retry_internal_test.go  |  35 +++++
+ backend/drive/upload.go               |  81 ++++++++++
+ backend/drive/upload_internal_test.go | 212 ++++++++++++++++++++++++++
+ cmd/bisync/bilib/output.go            |  47 ++++++
+ cmd/bisync/bilib/output_test.go       |  47 ++++++
+ cmd/bisync/help.go                    |  12 ++
+ cmd/bisync/lockfile.go                | 130 +++++++++++++---
+ cmd/bisync/lockfile_other.go          |  11 ++
+ cmd/bisync/lockfile_test.go           |  48 ++++++
+ cmd/bisync/lockfile_unix.go           |  14 ++
+ cmd/bisync/operations.go              | 120 +++++++++++----
+ cmd/bisync/rc.go                      |  27 ++--
+ fs/log/rclog.go                       |  91 +++++++++++
+ fs/log/rclog_test.go                  |  64 ++++++++
+ fs/log/slog.go                        |  27 ++++
+ fs/log/slog_test.go                   |  14 ++
+ fs/rc/jobs/job.go                     |   9 ++
+ fs/rc/jobs/job_test.go                |  21 +++
+ 20 files changed, 993 insertions(+), 62 deletions(-)
  create mode 100644 backend/drive/retry_internal_test.go
  create mode 100644 cmd/bisync/bilib/output_test.go
  create mode 100644 cmd/bisync/lockfile_other.go
@@ -80,35 +84,54 @@ index 34305b0..a132560 100644
  	}
  }
 diff --git a/backend/drive/drive_internal_test.go b/backend/drive/drive_internal_test.go
-index c4319ab..4486d1d 100644
+index c4319ab..d85ba86 100644
 --- a/backend/drive/drive_internal_test.go
 +++ b/backend/drive/drive_internal_test.go
-@@ -964,3 +964,19 @@ func TestRefillListRInputSendsQueuedDirectory(t *testing.T) {
+@@ -964,3 +964,38 @@ func TestRefillListRInputSendsQueuedDirectory(t *testing.T) {
  	require.Equal(t, listREntry{id: "folder", path: "folder"}, got)
  	wg.Done()
  }
 +
 +// TestChangeNotifyRunnerKeepsPageTokenOnError checks that a failed
-+// changes.list call returns the page token it was given, so the next poll
-+// resumes from there instead of starting again from a fresh token and
++// changes.list call returns the token of the page which failed, so the next
++// poll resumes from there instead of starting again from a fresh token and
 +// losing the changes in between.
 +func TestChangeNotifyRunnerKeepsPageTokenOnError(t *testing.T) {
-+	f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-+		w.Header().Set("Content-Type", "application/json")
-+		w.WriteHeader(http.StatusBadRequest)
-+		_, _ = io.WriteString(w, `{"error":{"code":400,"message":"bad request"}}`)
-+	}))
-+	f.dirCache = dircache.New("", "root-id", f)
-+	nextPageToken, err := f.changeNotifyRunner(context.Background(), func(string, fs.EntryType) {}, "page-token")
-+	require.Error(t, err)
-+	assert.Equal(t, "page-token", nextPageToken)
++	for _, test := range []struct {
++		name    string
++		failOn  string // page token whose request fails
++		wantTok string
++	}{
++		{name: "first page fails", failOn: "page-1", wantTok: "page-1"},
++		{name: "later page fails", failOn: "page-2", wantTok: "page-2"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			var tokens []string
++			f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				token := r.URL.Query().Get("pageToken")
++				tokens = append(tokens, token)
++				w.Header().Set("Content-Type", "application/json")
++				if token == test.failOn {
++					w.WriteHeader(http.StatusBadRequest)
++					_, _ = io.WriteString(w, `{"error":{"code":400,"message":"bad request"}}`)
++					return
++				}
++				_, _ = io.WriteString(w, `{"changes":[],"nextPageToken":"page-2"}`)
++			}))
++			f.dirCache = dircache.New("", "root-id", f)
++			nextPageToken, err := f.changeNotifyRunner(context.Background(), func(string, fs.EntryType) {}, "page-1")
++			require.Error(t, err)
++			assert.Equal(t, test.wantTok, nextPageToken)
++			assert.Equal(t, test.failOn, tokens[len(tokens)-1], "the failing request should be the last one made")
++		})
++	}
 +}
 diff --git a/backend/drive/retry_internal_test.go b/backend/drive/retry_internal_test.go
 new file mode 100644
-index 0000000..01a1388
+index 0000000..fd6f5d8
 --- /dev/null
 +++ b/backend/drive/retry_internal_test.go
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,35 @@
 +package drive
 +
 +import (
@@ -120,16 +143,32 @@ index 0000000..01a1388
 +	"google.golang.org/api/googleapi"
 +)
 +
-+func TestShouldRetryStorageQuotaExceeded(t *testing.T) {
-+	f := &Fs{}
-+	gerr := &googleapi.Error{Code: 403, Message: "The user's Drive storage quota has been exceeded.",
-+		Errors: []googleapi.ErrorItem{{Reason: "storageQuotaExceeded"}}}
-+	again, err := f.shouldRetry(context.Background(), gerr)
-+	assert.False(t, again)
-+	assert.True(t, fserrors.IsNoRetryError(err), "a full drive must not trigger a whole-sync retry")
++func TestShouldRetryQuotaErrors(t *testing.T) {
++	for _, test := range []struct {
++		name              string
++		reason            string
++		stopOnUploadLimit bool
++		wantNoRetry       bool
++		wantFatal         bool
++	}{
++		{name: "drive full", reason: "storageQuotaExceeded", wantNoRetry: true},
++		{name: "drive full with --drive-stop-on-upload-limit", reason: "storageQuotaExceeded", stopOnUploadLimit: true, wantFatal: true},
++		{name: "other quota", reason: "quotaExceeded"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			f := &Fs{}
++			f.opt.StopOnUploadLimit = test.stopOnUploadLimit
++			gerr := &googleapi.Error{Code: 403, Message: "quota exceeded",
++				Errors: []googleapi.ErrorItem{{Reason: test.reason}}}
++			again, err := f.shouldRetry(context.Background(), gerr)
++			assert.False(t, again)
++			assert.Equal(t, test.wantNoRetry, fserrors.IsNoRetryError(err), "NoRetryError")
++			assert.Equal(t, test.wantFatal, fserrors.IsFatalError(err), "FatalError")
++		})
++	}
 +}
 diff --git a/backend/drive/upload.go b/backend/drive/upload.go
-index 054024a..4efd565 100644
+index 054024a..2aabe59 100644
 --- a/backend/drive/upload.go
 +++ b/backend/drive/upload.go
 @@ -18,6 +18,7 @@ import (
@@ -158,7 +197,7 @@ index 054024a..4efd565 100644
  		return res.StatusCode, nil
  	}
  	err = googleapi.CheckResponse(res)
-@@ -214,6 +219,32 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
+@@ -214,6 +219,44 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
  			}
  			return again, err
  		})
@@ -188,16 +227,29 @@ index 054024a..4efd565 100644
 +				err = fserrors.RetryErrorf("drive: resumable upload made no progress at byte %d", committed)
 +			}
 +		}
++		if err == nil && StatusCode == statusResumeIncomplete && rx.committed >= 0 {
++			committed := rx.committed
++			chunkEnd := start + reqSize
++			switch {
++			case committed < start:
++				err = fmt.Errorf("drive: resumable upload: server committed %d bytes, before chunk start %d", committed, start)
++			case committed > chunkEnd:
++				err = fmt.Errorf("drive: resumable upload: server committed %d bytes, beyond chunk end %d", committed, chunkEnd)
++			case committed < chunkEnd:
++				err = fserrors.RetryErrorf("drive: resumable upload: chunk at %d not fully committed after %d attempts", start, maxPartialRounds+1)
++			}
++		}
  		closeErr := rw.Close()
  		if err != nil {
  			return nil, err
-@@ -249,3 +280,39 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
+@@ -249,3 +292,41 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
  	}
  	return rx.ret, nil
  }
 +
 +// maxPartialRounds limits how many times the rest of a partly committed
-+// chunk is resent before giving up.
++// chunk is resent before giving up. Slow but steady progress is not enough;
++// the chunk must be fully committed within these resends.
 +const maxPartialRounds = 5
 +
 +// parseCommitted returns the number of bytes the server has committed
@@ -225,6 +277,7 @@ index 054024a..4efd565 100644
 +func (o *offsetReadSeeker) Read(p []byte) (int, error) { return o.rs.Read(p) }
 +
 +func (o *offsetReadSeeker) Seek(offset int64, whence int) (int64, error) {
++	// Only io.SeekStart is supported; currently callers only use Seek(0, io.SeekStart).
 +	if whence == io.SeekStart {
 +		offset += o.off
 +	}
@@ -232,10 +285,10 @@ index 054024a..4efd565 100644
 +	return n - o.off, err
 +}
 diff --git a/backend/drive/upload_internal_test.go b/backend/drive/upload_internal_test.go
-index 9a90fe9..c65992e 100644
+index 9a90fe9..260c097 100644
 --- a/backend/drive/upload_internal_test.go
 +++ b/backend/drive/upload_internal_test.go
-@@ -6,6 +6,7 @@ import (
+@@ -6,10 +6,12 @@ import (
  	"io"
  	"net/http"
  	"net/http/httptest"
@@ -243,7 +296,12 @@ index 9a90fe9..c65992e 100644
  	"sync/atomic"
  	"testing"
  
-@@ -55,3 +56,78 @@ func TestResumableUploadRetry(t *testing.T) {
+ 	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/fserrors"
+ 	"github.com/rclone/rclone/lib/pacer"
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+@@ -55,3 +57,213 @@ func TestResumableUploadRetry(t *testing.T) {
  	assert.Equal(t, "fake-id", info.Id)
  	assert.Equal(t, int32(2), attempts.Load(), "expected exactly one failed attempt and one retry")
  }
@@ -288,6 +346,115 @@ index 9a90fe9..c65992e 100644
 +	assert.Equal(t, content, received, "server should end up with the whole file exactly once")
 +}
 +
++// TestResumableUploadPartialCommitMultiChunk checks that a partly committed
++// chunk is completed before uploading advances to the next chunk.
++func TestResumableUploadPartialCommitMultiChunk(t *testing.T) {
++	content := bytes.Repeat([]byte("abcdefghij"), 250) // 2500 bytes, chunks of 1000
++	var received []byte
++	var ranges []string
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, err := io.ReadAll(r.Body)
++		require.NoError(t, err)
++		ranges = append(ranges, r.Header.Get("Content-Range"))
++
++		switch len(ranges) {
++		case 1:
++			require.Len(t, body, 1000)
++			received = append(received, body[:500]...) // commit only the first half
++			w.Header().Set("Range", "bytes=0-499")
++			w.WriteHeader(statusResumeIncomplete)
++		case 2:
++			received = append(received, body...) // complete the first chunk
++			w.Header().Set("Range", "bytes=0-999")
++			w.WriteHeader(statusResumeIncomplete)
++		case 3:
++			received = append(received, body...) // second chunk
++			w.Header().Set("Range", "bytes=0-1999")
++			w.WriteHeader(statusResumeIncomplete)
++		case 4:
++			received = append(received, body...) // third chunk
++			w.Header().Set("Content-Type", "application/json")
++			_, _ = w.Write([]byte(`{"id":"fake-id"}`))
++		default:
++			t.Errorf("unexpected request %d", len(ranges))
++		}
++	}))
++	defer server.Close()
++
++	f := &Fs{pacer: fs.NewPacer(context.Background(), pacer.NewGoogleDrive()), client: server.Client()}
++	f.opt.ChunkSize = 1000
++	rx := &resumableUpload{f: f, remote: "remote", URI: server.URL, Media: bytes.NewReader(content),
++		MediaType: "application/octet-stream", ContentLength: int64(len(content))}
++
++	_, err := rx.Upload(context.Background())
++	require.NoError(t, err)
++	assert.Equal(t, []string{
++		"bytes 0-999/2500",
++		"bytes 500-999/2500",
++		"bytes 1000-1999/2500",
++		"bytes 2000-2499/2500",
++	}, ranges)
++	assert.Equal(t, content, received, "server should end up with the whole file exactly once")
++}
++
++// TestResumableUploadMissingRange checks that a 308 without a Range header
++// retains the existing assumption that the chunk was fully received.
++func TestResumableUploadMissingRange(t *testing.T) {
++	content := bytes.Repeat([]byte("abcdefghij"), 200) // 2000 bytes, chunks of 1000
++	var received []byte
++	var ranges []string
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, err := io.ReadAll(r.Body)
++		require.NoError(t, err)
++		ranges = append(ranges, r.Header.Get("Content-Range"))
++
++		received = append(received, body...)
++		if len(ranges) == 1 {
++			w.WriteHeader(statusResumeIncomplete) // deliberately no Range header
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write([]byte(`{"id":"fake-id"}`))
++	}))
++	defer server.Close()
++
++	f := &Fs{pacer: fs.NewPacer(context.Background(), pacer.NewGoogleDrive()), client: server.Client()}
++	f.opt.ChunkSize = 1000
++	rx := &resumableUpload{f: f, remote: "remote", URI: server.URL, Media: bytes.NewReader(content),
++		MediaType: "application/octet-stream", ContentLength: int64(len(content))}
++
++	_, err := rx.Upload(context.Background())
++	require.NoError(t, err)
++	require.Len(t, ranges, 2, "missing Range must not cause the chunk to be resent")
++	assert.Equal(t, "bytes 0-999/2000", ranges[0])
++	assert.Equal(t, "bytes 1000-1999/2000", ranges[1], "upload should advance by a full chunk")
++	assert.Equal(t, content, received)
++}
++
++// TestResumableUploadOverCommitted checks that a Range claiming more bytes
++// than were sent for the chunk is rejected rather than silently accepted.
++func TestResumableUploadOverCommitted(t *testing.T) {
++	content := bytes.Repeat([]byte("x"), 1000)
++	var calls atomic.Int32
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.ReadAll(r.Body)
++		calls.Add(1)
++		w.Header().Set("Range", "bytes=0-1000") // one byte beyond chunk and ContentLength
++		w.WriteHeader(statusResumeIncomplete)
++	}))
++	defer server.Close()
++
++	f := &Fs{pacer: fs.NewPacer(context.Background(), pacer.NewGoogleDrive()), client: server.Client()}
++	f.opt.ChunkSize = 1000
++	rx := &resumableUpload{f: f, remote: "remote", URI: server.URL, Media: bytes.NewReader(content),
++		MediaType: "application/octet-stream", ContentLength: int64(len(content))}
++
++	_, err := rx.Upload(context.Background())
++	require.Error(t, err)
++	assert.ErrorContains(t, err, "server committed 1001 bytes, beyond chunk end 1000")
++	assert.Equal(t, int32(1), calls.Load())
++}
++
 +// TestResumableUploadMultiChunkFullCommit checks the normal multi-chunk
 +// path is unchanged: each 308 commits the whole chunk.
 +func TestResumableUploadMultiChunkFullCommit(t *testing.T) {
@@ -313,6 +480,32 @@ index 9a90fe9..c65992e 100644
 +	_, err := rx.Upload(context.Background())
 +	require.NoError(t, err)
 +	assert.Equal(t, content, received)
++}
++
++func TestResumableUploadPartialRoundsExhausted(t *testing.T) {
++	content := bytes.Repeat([]byte("x"), 3001)
++	var calls atomic.Int32
++	var ranges []string
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.ReadAll(r.Body)
++		n := int(calls.Add(1))
++		ranges = append(ranges, r.Header.Get("Content-Range"))
++		w.Header().Set("Range", "bytes=0-"+strconv.Itoa(n-1))
++		w.WriteHeader(statusResumeIncomplete)
++	}))
++	defer server.Close()
++
++	f := &Fs{pacer: fs.NewPacer(context.Background(), pacer.NewGoogleDrive()), client: server.Client()}
++	f.opt.ChunkSize = 3000
++	rx := &resumableUpload{f: f, remote: "remote", URI: server.URL, Media: bytes.NewReader(content),
++		MediaType: "application/octet-stream", ContentLength: int64(len(content))}
++
++	_, err := rx.Upload(context.Background())
++	require.Error(t, err)
++	assert.ErrorContains(t, err, "not fully committed")
++	assert.True(t, fserrors.IsRetryError(err))
++	assert.Equal(t, int32(maxPartialRounds+1), calls.Load())
++	assert.NotContains(t, ranges, "bytes 3000-3000/3001", "must not start next chunk before current chunk committed")
 +}
 +
 +func TestParseCommitted(t *testing.T) {
@@ -1040,10 +1233,10 @@ index a6139a2..d2b1243 100644
  
 diff --git a/fs/log/rclog.go b/fs/log/rclog.go
 new file mode 100644
-index 0000000..7b34121
+index 0000000..b3d4fc1
 --- /dev/null
 +++ b/fs/log/rclog.go
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,91 @@
 +package log
 +
 +import (
@@ -1121,8 +1314,10 @@ index 0000000..7b34121
 +	logRing.mu.Lock()
 +	defer logRing.mu.Unlock()
 +	first := max(int64(1), logRing.next-logRingSize)
-+	dropped := since+1 < first
-+	from := max(since+1, first)
++	dropped := since < first-1
++	fromSeq := max(since, first-1)
++	fromSeq = min(fromSeq, logRing.next-1)
++	from := fromSeq + 1
 +	lines := make([]logLine, 0, logRing.next-from)
 +	for seq := from; seq < logRing.next; seq++ {
 +		lines = append(lines, logRing.lines[seq%logRingSize])
@@ -1135,10 +1330,10 @@ index 0000000..7b34121
 +}
 diff --git a/fs/log/rclog_test.go b/fs/log/rclog_test.go
 new file mode 100644
-index 0000000..a3b8a05
+index 0000000..5c7b415
 --- /dev/null
 +++ b/fs/log/rclog_test.go
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,64 @@
 +package log
 +
 +import (
@@ -1175,6 +1370,33 @@ index 0000000..a3b8a05
 +	require.NoError(t, err)
 +	assert.Equal(t, true, out["dropped"])
 +	assert.Len(t, out["lines"].([]logLine), logRingSize)
++}
++
++func TestRcLogSinceAhead(t *testing.T) {
++	call := rc.Calls.Get("core/log")
++	require.NotNil(t, call)
++	out, err := call.Fn(context.Background(), rc.Params{})
++	require.NoError(t, err)
++	since := out["next"].(int64)
++
++	tests := map[string]int64{
++		"next plus one":  since + 1,
++		"next plus many": since + 100,
++		"maximum int64":  int64(1<<63 - 1),
++	}
++	for name, value := range tests {
++		t.Run(name, func(t *testing.T) {
++			var got rc.Params
++			var callErr error
++			require.NotPanics(t, func() {
++				got, callErr = call.Fn(context.Background(), rc.Params{"since": value})
++			})
++			require.NoError(t, callErr)
++			assert.Empty(t, got["lines"])
++			assert.Equal(t, since, got["next"])
++			assert.Equal(t, false, got["dropped"])
++		})
++	}
 +}
 diff --git a/fs/log/slog.go b/fs/log/slog.go
 index 21719ef..9aac8c1 100644
@@ -1251,16 +1473,18 @@ index d9179b5..977242c 100644
 +	assert.Contains(t, b[1], "two")
 +}
 diff --git a/fs/rc/jobs/job.go b/fs/rc/jobs/job.go
-index 5d6e11b..6b92e9f 100644
+index 5d6e11b..821d962 100644
 --- a/fs/rc/jobs/job.go
 +++ b/fs/rc/jobs/job.go
-@@ -387,6 +387,13 @@ func rcJobStatus(ctx context.Context, in rc.Params) (out rc.Params, err error) {
+@@ -387,6 +387,15 @@ func rcJobStatus(ctx context.Context, in rc.Params) (out rc.Params, err error) {
  	if err != nil {
  		return nil, fmt.Errorf("reshape failed in job status: %w", err)
  	}
 +	// Documented above but previously never returned. Only while running,
 +	// so finished jobs don't re-create pruned stats groups.
 +	if job.Group != "" && !job.Finished {
++		// progress is optional, so it is left out rather than failing
++		// the whole status call if the stats can't be read
 +		if progress, err := accounting.StatsGroup(ctx, job.Group).RemoteStats(true); err == nil {
 +			out["progress"] = progress
 +		}
@@ -1269,7 +1493,7 @@ index 5d6e11b..6b92e9f 100644
  }
  
 diff --git a/fs/rc/jobs/job_test.go b/fs/rc/jobs/job_test.go
-index 60c5047..e7234b9 100644
+index 60c5047..aa78ffc 100644
 --- a/fs/rc/jobs/job_test.go
 +++ b/fs/rc/jobs/job_test.go
 @@ -572,6 +572,9 @@ func TestRcJobStatus(t *testing.T) {
@@ -1282,6 +1506,31 @@ index 60c5047..e7234b9 100644
  
  	in = rc.Params{"jobid": 123123123}
  	_, err = call.Fn(context.Background(), in)
+@@ -584,6 +587,24 @@ func TestRcJobStatus(t *testing.T) {
+ 	assert.Contains(t, err.Error(), "Didn't find key")
+ }
+ 
++func TestRcJobStatusFinishedHasNoProgress(t *testing.T) {
++	ctx := context.Background()
++	job, _, err := NewJob(ctx, shortFn, rc.Params{"_async": true})
++	require.NoError(t, err)
++	require.Eventually(t, func() bool {
++		job.mu.Lock()
++		defer job.mu.Unlock()
++		return job.Finished
++	}, 10*time.Second, 10*time.Millisecond)
++
++	call := rc.Calls.Get("job/status")
++	require.NotNil(t, call)
++	out, err := call.Fn(ctx, rc.Params{"jobid": job.ID})
++	require.NoError(t, err)
++	assert.Equal(t, true, out["finished"])
++	assert.NotContains(t, out, "progress", "finished jobs must not re-create their stats group")
++}
++
+ func TestRcJobList(t *testing.T) {
+ 	ctx := context.Background()
+ 	jobID.Store(0)
 -- 
 2.53.0
 
