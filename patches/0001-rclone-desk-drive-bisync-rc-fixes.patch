@@ -1,4 +1,4 @@
-From dee8ad7f8108b948f48f6baca2f3a21eb09490b8 Mon Sep 17 00:00:00 2001
+From 81d6a872eb2ed8d8abbdeb091d143a4df1ee58e8 Mon Sep 17 00:00:00 2001
 From: Joey Magnus <22943903+Joey-Magnus@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 08:50:42 -0500
 Subject: [PATCH] rclone-desk: Drive, bisync and rc fixes used by Rclone Desk
@@ -19,6 +19,8 @@ advance) and #10564 (core/log since overflow), and the extra tests asked
 for in review of #10552-10554.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Includes saurabhbhoir456's 580cff9 (core/log dropped for a negative since) from PR #10564.
 ---
  backend/drive/drive.go                |  10 +-
  backend/drive/drive_internal_test.go  |  35 +++++
@@ -34,13 +36,13 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  cmd/bisync/lockfile_unix.go           |  14 ++
  cmd/bisync/operations.go              | 120 +++++++++++----
  cmd/bisync/rc.go                      |  27 ++--
- fs/log/rclog.go                       |  91 +++++++++++
- fs/log/rclog_test.go                  |  64 ++++++++
+ fs/log/rclog.go                       | 105 +++++++++++++
+ fs/log/rclog_test.go                  | 109 +++++++++++++
  fs/log/slog.go                        |  27 ++++
  fs/log/slog_test.go                   |  14 ++
  fs/rc/jobs/job.go                     |   9 ++
  fs/rc/jobs/job_test.go                |  21 +++
- 20 files changed, 993 insertions(+), 62 deletions(-)
+ 20 files changed, 1052 insertions(+), 62 deletions(-)
  create mode 100644 backend/drive/retry_internal_test.go
  create mode 100644 cmd/bisync/bilib/output_test.go
  create mode 100644 cmd/bisync/lockfile_other.go
@@ -1233,10 +1235,10 @@ index a6139a2..d2b1243 100644
  
 diff --git a/fs/log/rclog.go b/fs/log/rclog.go
 new file mode 100644
-index 0000000..b3d4fc1
+index 0000000..0c62d7b
 --- /dev/null
 +++ b/fs/log/rclog.go
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,105 @@
 +package log
 +
 +import (
@@ -1259,8 +1261,11 @@ index 0000000..b3d4fc1
 +var logRing struct {
 +	mu      sync.Mutex
 +	started bool
-+	lines   []logLine // circular buffer
-+	next    int64     // seq of the next line to be written
++	// lines is a circular buffer: the line with seq s is stored at
++	// lines[s%logRingSize]. Both the writer below and rcLog rely on
++	// this indexing, including the fact that seq 1 lands in slot 1.
++	lines []logLine
++	next  int64 // seq of the next line to be written
 +}
 +
 +func startLogRing() {
@@ -1272,6 +1277,9 @@ index 0000000..b3d4fc1
 +	logRing.started = true
 +	logRing.lines = make([]logLine, logRingSize)
 +	logRing.next = 1
++	// AddOutput has no corresponding remove, so this handler stays
++	// installed for the rest of the process lifetime once core/log has
++	// been called, taking logRing.mu on every log line.
 +	Handler.AddOutput(false, func(level slog.Level, text string) {
 +		logRing.mu.Lock()
 +		defer logRing.mu.Unlock()
@@ -1289,8 +1297,10 @@ index 0000000..b3d4fc1
 +2000 lines, so a client can show the log while jobs run.
 +
 +The buffer starts on the first call to core/log, so lines logged before
-+that are not available. Lines are logged at the current log level, and
-+are not split by job.
++that are not available. The first call also installs a log handler which
++cannot be removed, so it keeps collecting lines for the rest of the
++process lifetime. Lines are logged at the current log level, and are not
++split by job.
 +
 +Parameters:
 +
@@ -1314,7 +1324,13 @@ index 0000000..b3d4fc1
 +	logRing.mu.Lock()
 +	defer logRing.mu.Unlock()
 +	first := max(int64(1), logRing.next-logRingSize)
-+	dropped := since < first-1
++	// Seq numbers start at 1, so a negative since asks for the same
++	// window as since=0: nothing at or below seq 0 ever existed, so
++	// nothing after it can have been dropped. Clamping here also stops
++	// a "give me everything" value from looking like a stale cursor.
++	// first is always at least 1, so first-1 cannot overflow.
++	requested := max(since, 0)
++	dropped := first-1 > requested
 +	fromSeq := max(since, first-1)
 +	fromSeq = min(fromSeq, logRing.next-1)
 +	from := fromSeq + 1
@@ -1330,14 +1346,15 @@ index 0000000..b3d4fc1
 +}
 diff --git a/fs/log/rclog_test.go b/fs/log/rclog_test.go
 new file mode 100644
-index 0000000..5c7b415
+index 0000000..0c21a6c
 --- /dev/null
 +++ b/fs/log/rclog_test.go
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,109 @@
 +package log
 +
 +import (
 +	"context"
++	"math"
 +	"testing"
 +
 +	"github.com/rclone/rclone/fs"
@@ -1346,7 +1363,22 @@ index 0000000..5c7b415
 +	"github.com/stretchr/testify/require"
 +)
 +
++// resetLogRing clears the process-global ring so each test starts from a
++// known state. The output handler installed by core/log stays registered
++// (AddOutput has no remove) and keeps writing to the ring.
++//
++// These tests must not call t.Parallel: they share logRing with every
++// other test in this package that logs.
++func resetLogRing() {
++	startLogRing()
++	logRing.mu.Lock()
++	defer logRing.mu.Unlock()
++	clear(logRing.lines)
++	logRing.next = 1
++}
++
 +func TestRcLog(t *testing.T) {
++	resetLogRing()
 +	call := rc.Calls.Get("core/log")
 +	require.NotNil(t, call)
 +	out, err := call.Fn(context.Background(), rc.Params{})
@@ -1373,6 +1405,7 @@ index 0000000..5c7b415
 +}
 +
 +func TestRcLogSinceAhead(t *testing.T) {
++	resetLogRing()
 +	call := rc.Calls.Get("core/log")
 +	require.NotNil(t, call)
 +	out, err := call.Fn(context.Background(), rc.Params{})
@@ -1397,6 +1430,34 @@ index 0000000..5c7b415
 +			assert.Equal(t, false, got["dropped"])
 +		})
 +	}
++}
++
++func TestRcLogSinceNegative(t *testing.T) {
++	resetLogRing()
++	call := rc.Calls.Get("core/log")
++	require.NotNil(t, call)
++
++	// Lines at or below seq 0 never existed, so a negative since must
++	// return the same window and dropped flag as since=0 while the ring
++	// has not wrapped.
++	for _, since := range []int64{-1, math.MinInt64} {
++		want, err := call.Fn(context.Background(), rc.Params{"since": int64(0)})
++		require.NoError(t, err)
++		got, err := call.Fn(context.Background(), rc.Params{"since": since})
++		require.NoError(t, err)
++		assert.Equal(t, want, got, "since=%d", since)
++		assert.Equal(t, false, got["dropped"], "since=%d", since)
++	}
++
++	// Once the ring has wrapped, a negative since is behind the oldest
++	// retained line, so dropped must be reported.
++	for range logRingSize + 10 {
++		fs.Errorf(nil, "filler")
++	}
++	out, err := call.Fn(context.Background(), rc.Params{"since": int64(-1)})
++	require.NoError(t, err)
++	assert.Equal(t, true, out["dropped"])
++	assert.Len(t, out["lines"].([]logLine), logRingSize)
 +}
 diff --git a/fs/log/slog.go b/fs/log/slog.go
 index 21719ef..9aac8c1 100644

@@ -49,7 +49,7 @@ It uses its own rclone (`/usr/lib/rclone-desk/rclone`), started as a private
 Download the `.deb` from [Releases](https://github.com/Joey-Magnus/rclone-desk/releases), then:
 
 ```bash
-sudo apt install ./rclone-desk_1.2.0_amd64.deb
+sudo apt install ./rclone-desk_1.2.1_amd64.deb
 ```
 
 If apt prints `Download is performed unsandboxed as root ... couldn't be accessed by
