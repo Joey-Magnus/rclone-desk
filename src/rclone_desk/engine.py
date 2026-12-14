@@ -115,13 +115,25 @@ class SyncEngine(QObject):
         """
         name, _, own = pair.remote.partition(":")
         path = own if path is None else path
+        opts = []
         if self.remote_types.get(name) == "drive":
             fmt = EXPORTS.get(pair.gdocs) if pair.mode == "download" else None
             if fmt:
-                return f"{name},export_formats='{fmt}':{path}"
-            if pair.skip_gdocs or pair.gdocs == "skip":
-                return f"{name},skip_gdocs=true:{path}"
-        return f"{name}:{path}"
+                opts.append(f"export_formats='{fmt}'")
+            elif pair.skip_gdocs or pair.gdocs == "skip":
+                opts.append("skip_gdocs=true")
+            if pair.shared_with_me and pair.mode == "download":
+                opts.append("shared_with_me=true")
+        return ",".join([name] + opts) + f":{path}"
+
+    def filters(self, pair: Pair) -> dict:
+        """The rclone filter for a run: exclude rules plus the size and age limits."""
+        f: dict = {"ExcludeRule": self.rules(pair)}
+        if pair.max_size_mb > 0:
+            f["MaxSize"] = f"{pair.max_size_mb}M"
+        if pair.max_age_days > 0:
+            f["MaxAge"] = f"{pair.max_age_days}d"
+        return f
 
     # ---- archive of replaced and deleted files ------------------------------
     def local_archive(self, pair: Pair) -> str:
@@ -214,7 +226,10 @@ class SyncEngine(QObject):
         method, params = self._job(pair, resync, dry, force)
         group = f"pair-{pair.id}-{int(time.time() * 1000)}"   # fresh stats per run
         params.update({"_async": True, "_group": group})
-        params["_filter"] = {"ExcludeRule": self.rules(pair)}
+        params["_filter"] = self.filters(pair)
+        log.info("[%s] %s filter: max size %s, max age %s, %d exclude rule(s); checksum=%s track renames=%s",
+                 pair.name, method, params["_filter"].get("MaxSize", "none"), params["_filter"].get("MaxAge", "none"),
+                 len(params["_filter"]["ExcludeRule"]), pair.checksum, pair.track_renames)
         try:
             log_offset = os.path.getsize(paths.RCLONE_LOG)
         except OSError:
@@ -265,14 +280,26 @@ class SyncEngine(QObject):
                 p["force"] = True
             if keep:
                 p["backupDir1"], p["backupDir2"] = arch_local, arch_cloud
+            if pair.checksum:
+                p["compare"] = "size,modtime,checksum"
+            if pair.track_renames:
+                p["_config"] = {"TrackRenames": True}
+                p["maxDeleteRenamesAware"] = True     # a rename must not count towards the delete brake
             return "sync/bisync", p
         src, dst = (remote, local) if pair.mode == "download" else (local, remote)
         method = "sync/copy" if pair.mode == "backup" else "sync/sync"
         p = {"srcFs": src, "dstFs": dst, "createEmptySrcDirs": True}
+        cfg: dict = {}
         if dry:
-            p["_config"] = {"DryRun": True}
+            cfg["DryRun"] = True
         elif keep:
-            p["_config"] = {"BackupDir": arch_local if pair.mode == "download" else arch_cloud}
+            cfg["BackupDir"] = arch_local if pair.mode == "download" else arch_cloud
+        if pair.checksum:
+            cfg["CheckSum"] = True
+        if pair.track_renames and method == "sync/sync":
+            cfg["TrackRenames"] = True
+        if cfg:
+            p["_config"] = cfg
         return method, p
 
     def stop(self, pid: str):

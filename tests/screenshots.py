@@ -24,7 +24,8 @@ json.dump({"pairs": [
      "id": "c3", "enabled": False},
 ], "mounts": [{"remote": "gdrive:", "mountpoint": f"{home}/GoogleDrive"}],
    "shares": [{"remote": "gdrive:Films", "kind": "dlna", "port": 8080},
-              {"remote": "gdrive:Photos", "kind": "http", "port": 8081, "user": "me", "password": "x"}],
+              {"remote": "gdrive:Photos", "kind": "http", "port": 8081, "user": "me", "password": "x"},
+              {"remote": "gdrive:Backups", "kind": "restic", "port": 8082, "user": "me", "password": "x"}],
    "settings": {"check_updates": False}}, open(f"{home}/cfg/rclone-desk/state.json", "w"))
 
 wrapper = f"{home}/rclone"

@@ -10,10 +10,21 @@ from .store import Share
 from .widgets import heading, muted
 
 KINDS = {
-    "http": ("Web page", "Open in any browser to view and download files. Read-only."),
-    "webdav": ("Network folder (WebDAV)", "Connect from a file manager on another computer or phone. Read-only."),
+    "http": ("Web page", "Open in any browser to view and download files. Always read-only."),
+    "webdav": ("Network folder (WebDAV)", "Connect from a file manager on another computer or phone."),
     "dlna": ("Media server (DLNA)", "Smart TVs and media players find it by themselves. No password possible."),
+    "sftp": ("SFTP server", "For file managers and backup tools that speak SFTP (SSH file transfer)."),
+    "ftp": ("FTP server", "For older devices such as scanners and cameras. FTP sends passwords unencrypted."),
+    "s3": ("S3 server", "For apps that store data in S3-compatible storage. The user name and password are "
+                        "the access key and the secret key; each top-level folder appears as a bucket."),
+    "nfs": ("NFS share", "For Linux and macOS computers. No password possible; the other computer mounts it."),
+    "restic": ("Restic backup target", "Lets the restic backup program on other computers back up into this "
+                                       "cloud folder. Always writable."),
 }
+NO_PASSWORD = {"dlna", "nfs"}            # kinds that cannot ask for one
+NEEDS_PASSWORD = {"s3"}                  # kinds that do not work without one
+ALWAYS_READ_ONLY = {"http", "dlna"}
+ALWAYS_WRITABLE = {"restic"}
 
 
 def lan_ip() -> str:
@@ -29,15 +40,39 @@ def lan_ip() -> str:
 
 
 def share_url(sh: Share) -> str:
+    """How another device reaches the share: a link, or a short instruction."""
+    ip = lan_ip()
     if sh.kind == "dlna":
         return "appears on TVs and media players as a media server"
-    return f"http://{lan_ip()}:{sh.port}/"
+    if sh.kind == "sftp":
+        return f"sftp://{sh.user + '@' if sh.user else ''}{ip}:{sh.port}/"
+    if sh.kind == "ftp":
+        return f"ftp://{ip}:{sh.port}/"
+    if sh.kind == "s3":
+        return f"S3 endpoint http://{ip}:{sh.port} (access key = user name, secret key = password)"
+    if sh.kind == "nfs":
+        return f"sudo mount -t nfs -o port={sh.port},mountport={sh.port},tcp {ip}:/ /mnt/cloud"
+    if sh.kind == "restic":
+        return f"restic -r rest:http://{sh.user + ':…@' if sh.user else ''}{ip}:{sh.port}/ init"
+    return f"http://{ip}:{sh.port}/"
+
+
+def writable(sh: Share) -> bool:
+    return sh.kind in ALWAYS_WRITABLE or (sh.writable and sh.kind not in ALWAYS_READ_ONLY)
 
 
 def start_params(sh: Share) -> dict:
-    p = {"type": sh.kind, "fs": sh.remote, "addr": f":{sh.port}", "vfsOpt": {"ReadOnly": True}}
-    if sh.kind != "dlna" and sh.user and sh.password:
+    p = {"type": sh.kind, "fs": sh.remote, "addr": f":{sh.port}"}
+    if sh.kind != "restic":                    # restic serves the storage directly, without a file-system layer
+        p["vfsOpt"] = {"ReadOnly": not writable(sh)}
+    has_pw = bool(sh.user and sh.password) and sh.kind not in NO_PASSWORD
+    if sh.kind == "s3":
+        if has_pw:
+            p["auth_key"] = [f"{sh.user},{sh.password}"]
+    elif has_pw:
         p.update({"user": sh.user, "pass": sh.password})
+    elif sh.kind == "sftp":
+        p["no_auth"] = True
     return p
 
 
@@ -76,6 +111,8 @@ class ShareDialog(QDialog):
         self.pw.setEchoMode(QLineEdit.EchoMode.Password)
         form.addRow("User name", self.user)
         form.addRow("Password", self.pw)
+        self.writable = QCheckBox("Let other devices add, change and delete files")
+        form.addRow(self.writable)
         self.auto = QCheckBox("Start sharing whenever Rclone Desk starts")
         form.addRow(self.auto)
         lay.addLayout(form)
@@ -91,20 +128,34 @@ class ShareDialog(QDialog):
         k = self.kind.currentData()
         self.kind_help.setText(KINDS[k][1])
         for w in (self.user, self.pw):
-            w.setEnabled(k != "dlna")
+            w.setEnabled(k not in NO_PASSWORD)
+        self.writable.setEnabled(k not in ALWAYS_READ_ONLY and k not in ALWAYS_WRITABLE)
+        if k in ALWAYS_WRITABLE:
+            self.writable.setChecked(True)
+        elif k in ALWAYS_READ_ONLY:
+            self.writable.setChecked(False)
 
     def _ok(self):
         k = self.kind.currentData()
         user, pw = self.user.text().strip(), self.pw.text()
+        if k in NO_PASSWORD:
+            user = pw = ""
         if bool(user) != bool(pw):
             QMessageBox.warning(self, "Password", "Fill in both the user name and the password, or neither.")
             return
+        if k in NEEDS_PASSWORD and not (user and pw):
+            QMessageBox.warning(self, "Password", "An S3 server needs an access key (user name) and a secret key "
+                                                  "(password).")
+            return
+        can_write = self.writable.isChecked()
         if not (user and pw) and QMessageBox.warning(
                 self, "No password",
-                "Without a password, anyone on your network can read these files"
-                + (" (media servers cannot have one)" if k == "dlna" else "") + ". Share anyway?",
+                "Without a password, anyone on your network can "
+                + ("read, change and delete" if can_write else "read") + " these files"
+                + (" (this kind of share cannot have one)" if k in NO_PASSWORD else "") + ". Share anyway?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
             return
         self.result_share = Share(remote=f"{self.account.currentData()}:{self.sub.text().strip().strip('/')}",
-                                  kind=k, port=self.port.value(), user=user, password=pw, auto=self.auto.isChecked())
+                                  kind=k, port=self.port.value(), user=user, password=pw, auto=self.auto.isChecked(),
+                                  writable=can_write)
         self.accept()

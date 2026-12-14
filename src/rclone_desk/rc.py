@@ -14,7 +14,7 @@ import secrets
 import shutil
 import socket
 
-from PyQt6.QtCore import QObject, QProcess, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, QUrl, pyqtSignal
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 from . import paths
@@ -49,16 +49,34 @@ class RcClient(QObject):
         self.user = "desk"
         self.password = secrets.token_urlsafe(24)
         self.version = ""
+        self.config_pass = ""            # password of an encrypted rclone.conf; never logged
+        self.extra_env: dict[str, str] = {}   # RCLONE_* settings that only apply at start
         self._stopping = False
         self._probe_tries = 0
 
     # ---- daemon lifecycle -------------------------------------------------
+    def child_env(self) -> QProcessEnvironment:
+        """Environment for any rclone process: adds the config password, never asks on a terminal."""
+        env = QProcessEnvironment.systemEnvironment()
+        if self.config_pass:
+            env.insert("RCLONE_CONFIG_PASS", self.config_pass)
+        env.insert("RCLONE_ASK_PASSWORD", "false")
+        return env
+
     def start(self):
         if not self.binary:
             self.failed.emit("rclone was not found. Reinstall rclone-desk or put rclone on PATH.")
             return
+        self._stopping = False
+        self.version = ""
         self.port = _free_port()
         self.proc = QProcess(self)
+        env = self.child_env()
+        for k, v in self.extra_env.items():
+            env.insert(k, v)
+        if self.extra_env:
+            log.info("rcd settings from the environment: %s", self.extra_env)
+        self.proc.setProcessEnvironment(env)
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.proc.readyReadStandardOutput.connect(self._drain)
         self.proc.finished.connect(self._on_exit)

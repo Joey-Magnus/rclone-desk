@@ -10,7 +10,7 @@ from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                              QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QInputDialog,
                              QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
-                             QRadioButton, QSpinBox, QStackedWidget, QTreeWidget,
+                             QRadioButton, QSpinBox, QStackedWidget, QTabWidget, QTreeWidget,
                              QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .rc import RcClient
@@ -336,10 +336,12 @@ class PairDialog(QDialog):
         sched.addStretch(1)
         lay.addLayout(sched)
 
-        adv = QGroupBox("Advanced")
-        adv.setCheckable(True)
-        adv.setChecked(False)
-        al = QFormLayout(adv)
+        # options, in two tabs so the dialog stays short enough for small screens
+        tabs = QTabWidget()
+        what, how = QWidget(), QWidget()
+        wl, hl = QFormLayout(what), QFormLayout(how)
+        tabs.addTab(what, "What to sync")
+        tabs.addTab(how, "How to sync")
         self.unselected = list(pair.unselected) if pair else []
         fr = QHBoxLayout()
         self.folders_lbl = muted("")
@@ -347,40 +349,65 @@ class PairDialog(QDialog):
         choose.clicked.connect(self._choose_folders)
         fr.addWidget(self.folders_lbl, 1)
         fr.addWidget(choose)
-        al.addRow("Folders to sync", fr)
-        self.keep_versions = QCheckBox("Keep files that a sync replaces or deletes, so they can be put back")
-        al.addRow(self.keep_versions)
+        wl.addRow("Folders to sync", fr)
+        self.max_size = QSpinBox()
+        self.max_size.setRange(0, 10_000_000)
+        self.max_size.setSpecialValueText("no limit")
+        self.max_size.setSuffix(" MB")
+        self.max_size.setToolTip("Bigger files are left where they are and not synced. 1 GB is 1024 MB.")
+        wl.addRow("Leave out files larger than", self.max_size)
+        self.max_age = QSpinBox()
+        self.max_age.setRange(0, 36500)
+        self.max_age.setSpecialValueText("no limit")
+        self.max_age.setSuffix(" days")
+        self.max_age.setToolTip("Files not changed for longer than this are left where they are and not synced.")
+        wl.addRow("Leave out files not changed for", self.max_age)
+        self.excludes = QPlainTextEdit()
+        self.excludes.setPlaceholderText("one pattern per line, e.g. *.iso or node_modules/**")
+        self.excludes.setMaximumHeight(90)
+        wl.addRow("Ignore files matching", self.excludes)
         self.gdocs = QComboBox()
         self.gdocs.addItem("Skip them (they are not real files)", "skip")
         self.gdocs.addItem("Download as Word, Excel and PowerPoint files", "office")
         self.gdocs.addItem("Download as PDF", "pdf")
-        al.addRow("Google Docs, Sheets, Slides", self.gdocs)
+        wl.addRow("Google Docs, Sheets, Slides", self.gdocs)
         self.gdocs_help = muted("Downloading Docs works with “Mirror to computer” only: an exported copy can't be "
                                 "synced back as a Google Doc.")
-        al.addRow(self.gdocs_help)
-        self.conflict = QComboBox()
-        for k, label in [("newer", "Keep the newer file"), ("older", "Keep the older file"),
-                         ("larger", "Keep the larger file"), ("path1", "Computer wins"),
-                         ("path2", "Cloud wins"), ("none", "Keep both (rename)")]:
-            self.conflict.addItem(label, k)
-        al.addRow("If a file changed on both sides", self.conflict)
-        self.max_delete = QSpinBox()
-        self.max_delete.setRange(1, 100)
-        self.max_delete.setSuffix(" %")
-        al.addRow("Stop if a sync would delete more than", self.max_delete)
-        self.excludes = QPlainTextEdit()
-        self.excludes.setPlaceholderText("one pattern per line, e.g. *.iso or node_modules/**")
-        self.excludes.setMaximumHeight(90)
-        al.addRow("Ignore files matching", self.excludes)
+        wl.addRow(self.gdocs_help)
+        self.shared = QCheckBox("The cloud folder is in “Shared with me” (works with “Mirror to computer” only)")
+        self.shared.setToolTip("Files other people shared with you are not inside your own Drive, so they can "
+                               "only be copied down to this computer.")
+        wl.addRow(self.shared)
         self.skipped = muted()
         self.skipped.setVisible(bool(pair and pair.skipped))
         if pair and pair.skipped:
             self.skipped.setText(f"{len(pair.skipped)} file(s) in Drive are skipped because their names are too long "
                                  "for this computer. Rename them in Drive to sync them.")
             self.skipped.setToolTip("\n".join(pair.skipped))
-        al.addRow(self.skipped)
-        lay.addWidget(adv)
-        self.adv = adv
+        wl.addRow(self.skipped)
+
+        self.keep_versions = QCheckBox("Keep files that a sync replaces or deletes, so they can be put back")
+        hl.addRow(self.keep_versions)
+        self.conflict = QComboBox()
+        for k, label in [("newer", "Keep the newer file"), ("older", "Keep the older file"),
+                         ("larger", "Keep the larger file"), ("path1", "Computer wins"),
+                         ("path2", "Cloud wins"), ("none", "Keep both (rename)")]:
+            self.conflict.addItem(label, k)
+        hl.addRow("If a file changed on both sides", self.conflict)
+        self.max_delete = QSpinBox()
+        self.max_delete.setRange(1, 100)
+        self.max_delete.setSuffix(" %")
+        hl.addRow("Stop if a sync would delete more than", self.max_delete)
+        self.checksum = QCheckBox("Compare file contents (checksums), not only size and date")
+        self.checksum.setToolTip("Slower, because every file's checksum is read on each sync, but it notices a "
+                                 "file whose contents changed while its size and date stayed the same.")
+        hl.addRow(self.checksum)
+        self.track_renames = QCheckBox("Notice renamed and moved files instead of uploading them again")
+        self.track_renames.setToolTip("Saves time and bandwidth when you reorganise folders. Both sides must "
+                                      "support checksums; encrypted folders do not.")
+        hl.addRow(self.track_renames)
+        lay.addWidget(tabs)
+        self.tabs = tabs
 
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(self._save)
@@ -404,6 +431,12 @@ class PairDialog(QDialog):
         self._folders_text()
         self.conflict.setCurrentIndex(max(0, self.conflict.findData(p.conflict)))
         self.max_delete.setValue(p.max_delete)
+        self.max_size.setValue(p.max_size_mb)
+        self.max_age.setValue(p.max_age_days)
+        self.checksum.setChecked(p.checksum)
+        self.track_renames.setChecked(p.track_renames)
+        self.shared.setChecked(p.shared_with_me)
+        self.account.currentIndexChanged.connect(lambda *_: self._mode_changed())
         self.excludes.setPlainText("\n".join(p.excludes if pair else DEFAULT_EXCLUDES))
         self.local.textChanged.connect(self._autoname)
         self.rpath.textChanged.connect(self._autoname)
@@ -413,6 +446,11 @@ class PairDialog(QDialog):
         mode = next((b.property("mode") for b in self.mode_group.buttons() if b.isChecked()), "bisync")
         self.gdocs.setEnabled(mode == "download")
         self.gdocs_help.setVisible(mode != "download")
+        drive = self.remotes.get(self.account.currentData()) == "drive"
+        self.shared.setVisible(drive)
+        self.shared.setEnabled(mode == "download")
+        self.conflict.setEnabled(mode == "bisync")
+        self.track_renames.setEnabled(mode in ("bisync", "upload", "download"))
 
     def _folders_text(self):
         n = len(self.unselected)
@@ -464,7 +502,15 @@ class PairDialog(QDialog):
             os.makedirs(local, exist_ok=True)
         remote = f"{acct}:{self.rpath.text().strip().strip('/')}"
         p = self.editing or Pair(name="", local="", remote="")
-        changed_ends = (p.local, p.remote, p.mode) != (local, remote, mode)
+        shared = self.shared.isChecked() and self.remotes.get(acct) == "drive" and mode == "download"
+        # what each side is compared on; a change needs a fresh two-way comparison
+        compared = (self.max_size.value(), self.max_age.value(), self.checksum.isChecked())
+        if compared != (p.max_size_mb, p.max_age_days, p.checksum) and mode == "bisync":
+            p.initialised = False
+        p.max_size_mb, p.max_age_days, p.checksum = compared
+        p.track_renames = self.track_renames.isChecked() and mode != "backup"
+        changed_ends = (p.local, p.remote, p.mode, p.shared_with_me) != (local, remote, mode, shared)
+        p.shared_with_me = shared
         p.name = self.name.text().strip() or self.name.placeholderText()
         p.local, p.remote, p.mode = local, remote, mode
         p.interval_min = self.interval.value()

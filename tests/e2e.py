@@ -421,6 +421,183 @@ for kind in ("webdav", "dlna"):
     check("ok" in r, f"serve/start {kind} {r.get('err', '')}")
     call(rc, "serve/stop", {"id": r.get("ok", {}).get("id")})
 
+# ---- 1.3: size and age filters ---------------------------------------------------
+fl = f"{T}/filt-local"
+write(f"{fl}/small.txt", "small")
+with open(f"{fl}/big.bin", "wb") as f:
+    f.write(os.urandom(2 * 2**20))
+write(f"{fl}/old.txt", "old")
+os.utime(f"{fl}/old.txt", (time.time() - 400 * 86400,) * 2)
+fp = Pair(name="filt", local=fl, remote="root:filt", mode="backup", interval_min=0, max_size_mb=1, max_age_days=30)
+store.pairs.append(fp)
+ok, msg = run(fp)
+got = sorted(os.listdir(f"{root_c}/filt")) if os.path.isdir(f"{root_c}/filt") else []
+check(ok and got == ["small.txt"], f"size and age limits leave out the big and the old file: {got} {msg}")
+fp.max_size_mb = fp.max_age_days = 0
+ok, msg = run(fp)
+check(ok and sorted(os.listdir(f"{root_c}/filt")) == ["big.bin", "old.txt", "small.txt"], f"without limits everything syncs: {msg}")
+
+# ---- 1.3: compare by checksum, notice renames -------------------------------------
+cl = f"{T}/sum-local"
+write(f"{cl}/same-size.txt", "AAAA")
+with open(f"{cl}/movie.bin", "wb") as f:
+    f.write(os.urandom(300_000))
+cp = Pair(name="sum", local=cl, remote="root:sum", mode="upload", interval_min=0, keep_versions=False)
+store.pairs.append(cp)
+ok, msg = run(cp)
+stamp = os.stat(f"{cl}/same-size.txt").st_mtime_ns
+write(f"{root_c}/sum/same-size.txt", "BBBB")                 # same size and time, other contents
+os.utime(f"{root_c}/sum/same-size.txt", ns=(stamp, stamp))
+ok, msg = run(cp)
+check(ok and open(f"{root_c}/sum/same-size.txt").read() == "BBBB", "by size and date alone the changed file goes unnoticed")
+cp.checksum = True
+ok, msg = run(cp)
+check(ok and open(f"{root_c}/sum/same-size.txt").read() == "AAAA", f"checksum compare notices and repairs it: {msg}")
+cp.track_renames = True
+os.rename(f"{cl}/movie.bin", f"{cl}/film.bin")
+off = os.path.getsize(paths.RCLONE_LOG)
+ok, msg = run(cp)
+with open(paths.RCLONE_LOG) as f:
+    f.seek(off)
+    tail = f.read()
+check(ok and os.path.exists(f"{root_c}/sum/film.bin") and not os.path.exists(f"{root_c}/sum/movie.bin")
+      and "Renamed from" in tail, f"a renamed file is moved in the cloud, not uploaded again: {msg}")
+bl = f"{T}/sum-bi"
+for n in ("one", "two", "three", "four"):
+    write(f"{bl}/{n}.txt", n)
+bp = Pair(name="sumbi", local=bl, remote="root:sumbi", mode="bisync", interval_min=0, checksum=True, track_renames=True)
+store.pairs.append(bp)
+ok, msg = run(bp)
+os.rename(f"{bl}/one.txt", f"{bl}/uno.txt")
+ok2, msg2 = run(bp)
+check(ok and ok2 and sorted(os.listdir(f"{root_c}/sumbi")) == ["four.txt", "three.txt", "two.txt", "uno.txt"], f"two-way sync runs with checksum compare and rename tracking: {msg} / {msg2}")
+
+# ---- 1.3: Shared with me as a source ----------------------------------------------
+eng.remote_types["g"] = "drive"
+sp = Pair(name="s", local="/x", remote="g:Team", mode="download", shared_with_me=True)
+check(eng.remote_spec(sp) == "g,skip_gdocs=true,shared_with_me=true:Team", f"shared-with-me source: {eng.remote_spec(sp)}")
+sp.mode = "bisync"
+check("shared_with_me" not in eng.remote_spec(sp), "shared-with-me is only used for Mirror to computer")
+sp.mode, sp.gdocs = "download", "pdf"
+check(eng.remote_spec(sp) == "g,export_formats='pdf',shared_with_me=true:Team", f"shared-with-me with Docs export: {eng.remote_spec(sp)}")
+
+# ---- 1.3: combined storage, split files, compressed folder -------------------------
+from rclone_desk.accounts import union_params  # noqa: E402
+
+os.makedirs(f"{T}/disk1")
+os.makedirs(f"{T}/disk2")
+write(f"{T}/disk2/only-on-2.txt", "2")
+for n in ("d1", "d2"):
+    call(rc, "config/create", {"name": n, "type": "alias", "parameters": {"remote": f"{T}/disk{n[1]}"}})
+r = call(rc, "config/create", {"name": "pool", "type": "union", "parameters": union_params(["d1", "d2"]),
+                               "opt": {"nonInteractive": True}})
+ls = [e["Name"] for e in call(rc, "operations/list", {"fs": "pool:", "remote": ""}).get("ok", {}).get("list", [])]
+r2 = call(rc, "operations/copyfile", {"srcFs": cl, "srcRemote": "film.bin", "dstFs": "pool:", "dstRemote": "film.bin"})
+on = [d for d in ("disk1", "disk2") if os.path.exists(f"{T}/{d}/film.bin")]
+check("ok" in r and ls == ["only-on-2.txt"] and "ok" in r2 and len(on) == 1,
+      f"combined storage lists every account and stores a new file on one of them: {ls} {on} {r.get('err', '')}{r2.get('err', '')}")
+check(union_params(["my drive", "b"], "Pool")["upstreams"] == '"my drive:Pool" b:Pool', "combined storage quotes names with spaces")
+r = call(rc, "config/create", {"name": "big", "type": "chunker", "parameters": {"remote": "root:Chunked", "chunk_size": "1M"},
+                               "opt": {"nonInteractive": True}})
+r2 = call(rc, "operations/copyfile", {"srcFs": fl, "srcRemote": "big.bin", "dstFs": "big:", "dstRemote": "big.bin"})
+pieces = [f for f in os.listdir(f"{root_c}/Chunked")] if os.path.isdir(f"{root_c}/Chunked") else []
+ls = call(rc, "operations/list", {"fs": "big:", "remote": ""}).get("ok", {}).get("list", [])
+check("ok" in r and "ok" in r2 and len(pieces) >= 2 and [(e["Name"], e["Size"]) for e in ls] == [("big.bin", 2 * 2**20)],
+      f"split-files account stores pieces and shows one whole file: {len(pieces)} piece(s) {r2.get('err', '')}")
+r = call(rc, "config/create", {"name": "packed", "type": "compress", "parameters": {"remote": "root:Compressed"},
+                               "opt": {"nonInteractive": True}})
+write(f"{T}/plain/long.txt", "the same line again\n" * 5000)
+r2 = call(rc, "operations/copyfile", {"srcFs": f"{T}/plain", "srcRemote": "long.txt", "dstFs": "packed:", "dstRemote": "long.txt"})
+stored = sum(os.path.getsize(os.path.join(f"{root_c}/Compressed", f)) for f in os.listdir(f"{root_c}/Compressed")) \
+    if os.path.isdir(f"{root_c}/Compressed") else -1
+ls = call(rc, "operations/list", {"fs": "packed:", "remote": ""}).get("ok", {}).get("list", [])
+check("ok" in r and "ok" in r2 and 0 < stored < 20000 and [(e["Name"], e["Size"]) for e in ls] == [("long.txt", 100000)],
+      f"compressed folder stores {stored} bytes for a 100000-byte file {r2.get('err', '')}")
+
+# ---- 1.3: more share types, writable shares ---------------------------------------
+import socket  # noqa: E402
+
+for kind, user, pw in (("sftp", "me", "pw"), ("sftp", "", ""), ("ftp", "me", "pw"), ("s3", "ACCESSKEY1", "SECRETKEY1"),
+                       ("nfs", "", ""), ("restic", "me", "pw")):
+    sh2 = Share(remote="root:", kind=kind, port=_free_port(), user=user, password=pw)
+    r = call(rc, "serve/start", serve.start_params(sh2))
+    try:
+        socket.create_connection(("127.0.0.1", sh2.port), timeout=3).close()
+        listening = True
+    except OSError:
+        listening = False
+    check("ok" in r and listening, f"serve/start {kind}{' with password' if user else ''} listens {r.get('err', '')}")
+    call(rc, "serve/stop", {"id": r.get("ok", {}).get("id")})
+sh3 = Share(remote="root:", kind="s3", port=_free_port(), user="ACCESSKEY1", password="SECRETKEY1")
+r = call(rc, "serve/start", serve.start_params(sh3))
+s3fs = f":s3,provider=Rclone,endpoint='http://127.0.0.1:{sh3.port}',access_key_id=ACCESSKEY1,secret_access_key=SECRETKEY1:"
+ls = call(rc, "operations/list", {"fs": s3fs, "remote": "filt"}).get("ok", {}).get("list", [])
+bad = call(rc, "operations/list", {"fs": s3fs.replace("SECRETKEY1", "WRONGKEY99"), "remote": "filt"})
+check(sorted(e["Name"] for e in ls) == ["big.bin", "old.txt", "small.txt"] and "err" in bad,
+      f"S3 share serves a folder as a bucket and refuses a wrong key: {[e['Name'] for e in ls]}")
+call(rc, "serve/stop", {"id": r.get("ok", {}).get("id")})
+
+
+def put(port, name, data):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/{name}", data=data, method="PUT")
+    try:
+        return urllib.request.urlopen(req, timeout=5).status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+for can_write in (False, True):
+    sh4 = Share(remote="root:", kind="webdav", port=_free_port(), writable=can_write)
+    r = call(rc, "serve/start", serve.start_params(sh4))
+    code = put(sh4.port, f"dav-{can_write}.txt", b"hello")
+    made = os.path.exists(f"{root_c}/dav-{can_write}.txt")
+    check("ok" in r and made == can_write and (code < 300) == can_write,
+          f"network folder {'accepts' if can_write else 'refuses'} changes when {'writable' if can_write else 'read-only'} (HTTP {code})")
+    call(rc, "serve/stop", {"id": r.get("ok", {}).get("id")})
+check(not serve.writable(Share(remote="x:", kind="http", writable=True)) and serve.writable(Share(remote="x:", kind="restic")),
+      "web page shares stay read-only; restic targets are writable")
+
+# ---- 1.3: Drive settings reach rclone ----------------------------------------------
+from rclone_desk.store import Settings, rclone_env  # noqa: E402
+
+env13 = rclone_env(Settings(drive_chunk_mb=64, drive_ack_abuse=True))
+check(env13 == {"RCLONE_DRIVE_CHUNK_SIZE": "64M", "RCLONE_DRIVE_ACKNOWLEDGE_ABUSE": "true"} and rclone_env(Settings()) == {},
+      f"Drive settings become rclone environment variables: {env13}")
+bad = subprocess.run([RCLONE, "lsf", ":drive:"], capture_output=True, text=True, timeout=60,
+                     env={**os.environ, "RCLONE_DRIVE_CHUNK_SIZE": "3M"})
+check("isn't a power of two" in bad.stderr, f"rclone reads the Drive chunk size from the environment: {bad.stderr[-120:]}")
+
 rc.stop()
+
+# ---- 1.3: password for the saved accounts -------------------------------------------
+from rclone_desk import vault  # noqa: E402
+
+cfg = vault.config_path(RCLONE)
+check(cfg == os.environ["RCLONE_CONFIG"] and not vault.is_encrypted(cfg), "config file found, not encrypted yet")
+err = vault.set_password(RCLONE, cfg, "pässword 12345")
+check(err == "" and vault.is_encrypted(cfg) and b"nas.invalid" not in open(cfg, "rb").read(), f"config file is encrypted {err}")
+check(vault.check(RCLONE, "pässword 12345") and not vault.check(RCLONE, "wrong"), "only the right password opens it")
+rc2 = RcClient()
+rc2.config_pass = "pässword 12345"
+rc2.extra_env = env13
+rc2.start()
+wait(lambda: rc2.version, 20)
+dump = call(rc2, "config/dump").get("ok", {})
+environ = open(f"/proc/{rc2.proc.processId()}/environ", "rb").read().split(b"\0") if rc2.version else []
+check("pool" in dump and "nas" in dump and b"RCLONE_DRIVE_CHUNK_SIZE=64M" in environ,
+      f"rclone starts with the password and the Drive settings: {sorted(dump)[:4]}")
+call(rc2, "config/create", {"name": "added-later", "type": "alias", "parameters": {"remote": T}})
+rc2.stop()
+check(vault.is_encrypted(cfg), "the file stays encrypted after rclone saves a change to it")
+rc3 = RcClient()
+rc3.start()
+wait(lambda: rc3.version, 6)
+r = call(rc3, "config/dump") if rc3.version else {"err": "rclone did not start"}
+check("err" in r or not r.get("ok"), "without the password rclone cannot read the accounts")
+rc3.stop()
+check(vault.remove_password(RCLONE, cfg, "wrong") != "" and vault.is_encrypted(cfg), "a wrong password cannot remove the protection")
+err = vault.remove_password(RCLONE, cfg, "pässword 12345")
+check(err == "" and not vault.is_encrypted(cfg) and b"added-later" in open(cfg, "rb").read(), f"password removed, accounts intact {err}")
+
 print(f"\n{'ALL PASSED' if not fails else f'{len(fails)} FAILED: ' + '; '.join(fails)}  (logs in {T}/cache)")
 sys.exit(1 if fails else 0)

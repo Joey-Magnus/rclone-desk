@@ -110,11 +110,20 @@ def main(argv=None):
 
     from .engine import SyncEngine
     from .rc import RcClient
-    from .store import Store
+    from . import vault
+    from .store import Store, rclone_env
     from .window import MainWindow
 
     store = Store()
     rc = RcClient()
+    rc.extra_env = rclone_env(store.settings)
+    if rc.binary and vault.is_encrypted(vault.config_path(rc.binary)):
+        # the saved accounts are password protected: nothing works without it
+        pw = vault.unlock(rc.binary)
+        if pw is None:
+            log.info("no config password given; quitting")
+            return 0
+        rc.config_pass = pw
     engine = SyncEngine(rc, store)
     win = MainWindow(rc, store, engine)
 
@@ -148,12 +157,12 @@ def main(argv=None):
     rc.start()
     code = app.exec()
     if getattr(win, "restart_requested", False):
-        # a newer version was installed while we were running: start it
+        # a newer version was installed, or a setting needs a fresh start
         server.close()
         argv = [a for a in sys.orig_argv if a != "--minimized"]
         if not win.isVisible():
             argv.append("--minimized")
-        log.info("restarting into the installed version: %s", argv[0])
+        log.info("restarting: %s", argv[0])
         os.execv(argv[0], argv)
     return code
 

@@ -10,8 +10,10 @@ source-built [rclone](https://github.com/rclone/rclone).
   - backup that never deletes
 
   Each pair runs on its own schedule. Features include a preview (dry run), a
-  safety brake on mass deletes, conflict rules, ignore patterns, a folder tree
-  to choose what syncs, and a checksum **verify** that changes nothing.
+  safety brake on mass deletes, conflict rules, ignore patterns, size and age
+  limits, a folder tree to choose what syncs, and a checksum **verify** that
+  changes nothing. A pair can compare file contents (checksums) instead of
+  size and date, and notice renamed files instead of uploading them again.
 - **Safety net:** files a sync replaces or deletes are kept (30 days by
   default) and can be put back from "Replaced and deleted files".
 - **Accounts:** Google Drive, OneDrive, Dropbox, Box, pCloud, Nextcloud/WebDAV,
@@ -19,15 +21,27 @@ source-built [rclone](https://github.com/rclone/rclone).
   - guided setup of **your own Google API key** (rclone's shared key is rate
     limited from 1 April 2027)
   - **encrypted folders** (rclone `crypt`): files are encrypted before upload
+  - **combined storage** (rclone `union`): several accounts pooled into one
+  - **split large files** (`chunker`) and **compressed folders** (`compress`)
   - used and free storage, empty trash, find duplicate names
+  - optional **password** that encrypts the saved sign-ins (rclone config
+    encryption); the desktop keyring can remember it if `secret-tool` is
+    installed
 - **Files:** browse an account without syncing it: upload, download, rename,
   delete and copy a share link.
+  - Google Drive **Shared with me**: browse, download, or copy into your Drive;
+    a shared folder can also be mirrored to this computer
+  - Google Drive **Trash**: see trashed files and put a folder's trash back
+  - **Copy between accounts:** copy, move or mirror a folder from one cloud to
+    another, with a preview
+  - **What uses space:** sizes of every folder and the largest files
 - **Google Docs:** skipped by default, or exported as Office files or PDF when
   mirroring to this computer.
 - **Drive as folder:** mount an account with the VFS cache and browse it in
   Dolphin. It can mount automatically at start.
 - **Share on network:** serve a cloud folder to other devices at home as a web
-  page, a WebDAV folder, or a DLNA media server.
+  page, a WebDAV folder, a DLNA media server, an SFTP, FTP, S3 or NFS server,
+  or a restic backup target. Shares are read-only unless you allow changes.
 - **Activity:** live transfers with speed and progress, plus a history of what
   happened and rclone's live log.
 - **Tray and background:** the app runs in the system tray and can start at
@@ -49,7 +63,7 @@ It uses its own rclone (`/usr/lib/rclone-desk/rclone`), started as a private
 Download the `.deb` from [Releases](https://github.com/Joey-Magnus/rclone-desk/releases), then:
 
 ```bash
-sudo apt install ./rclone-desk_1.2.2_amd64.deb
+sudo apt install ./rclone-desk_1.3.0_amd64.deb
 ```
 
 If apt prints `Download is performed unsandboxed as root ... couldn't be accessed by

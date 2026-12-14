@@ -29,6 +29,9 @@ PROVIDERS = [
     ("s3", "S3-compatible storage", "Amazon S3, Cloudflare R2, Wasabi, MinIO…", ("folder-cloud", "network-server"), "form"),
     ("b2", "Backblaze B2", "Application key from your B2 account", ("folder-cloud",), "form"),
     ("crypt", "Encrypted folder", "Encrypt files before they leave this computer", ("folder-locked", "document-encrypt"), "crypt"),
+    ("union", "Combined storage", "Pool several accounts into one big drive", ("folder-cloud", "drive-multidisk"), "union"),
+    ("chunker", "Split large files", "Store files bigger than a service allows, in pieces", ("folder-cloud", "split"), "wrap"),
+    ("compress", "Compressed folder", "Compress files before upload to save space", ("folder-tar", "application-x-archive", "folder-cloud"), "wrap"),
 ]
 
 # field: (key, label, placeholder, kind)   kind: text | password | int | choice:a,b,c
@@ -129,6 +132,7 @@ class OAuthDialog(QDialog):
         self.proc.finished.connect(self._done)
         # never log args: they can hold a client secret
         log.info("running rclone %s (%d args)", " ".join(args[:3]), len(args))
+        self.proc.setProcessEnvironment(rc.child_env())
         self.proc.start(rc.binary, args)
         self.proc.closeWriteChannel()
 
@@ -330,6 +334,147 @@ class CryptDialog(QDialog):
         self.rc.call("config/create", {"name": name, "type": "crypt", "parameters": params,
                                        "opt": {"obscure": True, "nonInteractive": True}},
                      ok, lambda e: QMessageBox.warning(self, "Encrypted folder", e[:600]))
+
+
+class UnionDialog(QDialog):
+    """Several accounts shown as one (rclone union)."""
+
+    def __init__(self, rc: RcClient, remotes: dict[str, str], parent=None):
+        super().__init__(parent)
+        self.rc, self.existing = rc, set(remotes)
+        self.created = ""
+        self.setWindowTitle("Combined storage")
+        self.setMinimumWidth(540)
+        lay = QVBoxLayout(self)
+        lay.addWidget(heading("Pool accounts into one drive", 1.3))
+        lay.addWidget(muted("Tick two or more accounts. Together they appear as one account whose size is the sum "
+                            "of them all. Each new file goes to the account with the most free space; existing "
+                            "files stay where they are and can still be reached through their own account."))
+        form = QFormLayout()
+        self.name = QLineEdit(suggest_name("pool", self.existing))
+        form.addRow("Nickname", self.name)
+        lay.addLayout(form)
+        self.list = QListWidget()
+        for n, t in sorted(remotes.items()):
+            if t != "union":
+                it = QListWidgetItem(n)
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                it.setCheckState(Qt.CheckState.Unchecked)
+                self.list.addItem(it)
+        lay.addWidget(self.list, 1)
+        self.folder = QLineEdit()
+        self.folder.setPlaceholderText("optional: use only this folder of each account, e.g. Pool")
+        lay.addWidget(self.folder)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.button(QDialogButtonBox.StandardButton.Ok).setText("Create")
+        bb.accepted.connect(self._go)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def chosen(self) -> list[str]:
+        return [self.list.item(i).text() for i in range(self.list.count())
+                if self.list.item(i).checkState() == Qt.CheckState.Checked]
+
+    def _go(self):
+        name, picked = self.name.text().strip(), self.chosen()
+        if not NAME_RE.match(name) or name in self.existing:
+            QMessageBox.warning(self, "Nickname", "Pick a new nickname using letters, digits, - _ . or space.")
+            return
+        if len(picked) < 2:
+            QMessageBox.warning(self, "Accounts", "Tick at least two accounts to combine.")
+            return
+        params = union_params(picked, self.folder.text())
+
+        def ok(_r):
+            self.created = name
+            self.accept()
+
+        log.info("creating union %s over %s", name, params["upstreams"])
+        self.rc.call("config/create", {"name": name, "type": "union", "parameters": params,
+                                       "opt": {"nonInteractive": True}},
+                     ok, lambda e: QMessageBox.warning(self, "Combined storage", e[:600]))
+
+
+def union_params(accounts: list[str], folder: str = "") -> dict:
+    """rclone union settings: new files go to the upstream with the most free space."""
+    folder = folder.strip().strip("/")
+    ups = " ".join(f'"{a}:{folder}"' if " " in a + folder else f"{a}:{folder}" for a in accounts)
+    return {"upstreams": ups, "create_policy": "mfs", "action_policy": "epall", "search_policy": "ff"}
+
+
+# what each wrapper adds: (heading, explanation, default folder, extra field)
+WRAPPERS = {
+    "chunker": ("Split large files into pieces",
+                "Some services refuse files above a certain size. Files stored through this account are cut into "
+                "pieces on upload and put back together on download. Always reach them through this account: "
+                "looked at directly, the folder holds the pieces.", "Chunked"),
+    "compress": ("Compress files before upload",
+                 "Files stored through this account are compressed (gzip) on this computer first, which saves space "
+                 "for text, documents and databases; photos, video and archives are already compressed and gain "
+                 "little. Always reach them through this account. rclone marks this feature as experimental.",
+                 "Compressed"),
+}
+
+
+class WrapDialog(QDialog):
+    """A folder of an existing account seen through a chunker or compress layer."""
+
+    def __init__(self, rc: RcClient, rtype: str, remotes: dict[str, str], parent=None):
+        super().__init__(parent)
+        self.rc, self.rtype, self.existing = rc, rtype, set(remotes)
+        self.created = ""
+        title, text, folder = WRAPPERS[rtype]
+        self.setWindowTitle(title)
+        self.setMinimumWidth(540)
+        lay = QVBoxLayout(self)
+        lay.addWidget(heading(title, 1.3))
+        lay.addWidget(muted(text))
+        form = QFormLayout()
+        self.name = QLineEdit(suggest_name("big" if rtype == "chunker" else "packed", self.existing))
+        form.addRow("Nickname", self.name)
+        self.account = QComboBox()
+        for n, t in sorted(remotes.items()):
+            if t != rtype:
+                self.account.addItem(n, n)
+        form.addRow("Stored in account", self.account)
+        self.folder = QLineEdit(folder)
+        form.addRow("Cloud folder", self.folder)
+        self.size = QSpinBox()
+        self.size.setRange(1, 1_000_000)
+        self.size.setValue(2048)
+        self.size.setSuffix(" MB")
+        if rtype == "chunker":
+            form.addRow("Size of each piece", self.size)
+        lay.addLayout(form)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.button(QDialogButtonBox.StandardButton.Ok).setText("Create")
+        bb.accepted.connect(self._go)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _go(self):
+        name, folder = self.name.text().strip(), self.folder.text().strip().strip("/")
+        if not NAME_RE.match(name) or name in self.existing:
+            QMessageBox.warning(self, "Nickname", "Pick a new nickname using letters, digits, - _ . or space.")
+            return
+        if not self.account.currentData():
+            QMessageBox.warning(self, "Account", "Connect an account first; this folder lives inside it.")
+            return
+        if not folder:
+            QMessageBox.warning(self, "Folder", "Give these files a folder of their own.")
+            return
+        params = {"remote": f"{self.account.currentData()}:{folder}"}
+        if self.rtype == "chunker":
+            params["chunk_size"] = f"{self.size.value()}M"
+
+        def ok(_r):
+            self.created = name
+            self.accept()
+
+        log.info("creating %s %s over %s", self.rtype, name, params["remote"])
+        self.rc.call("config/create", {"name": name, "type": self.rtype, "parameters": params,
+                                       "opt": {"nonInteractive": True}},
+                     ok, lambda e: QMessageBox.warning(self, self.windowTitle(), e[:600]))
 
 
 class ClientIdDialog(QDialog):

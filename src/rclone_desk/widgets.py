@@ -217,7 +217,8 @@ class PairCard(Card):
 
 TYPE_LABELS = {"drive": "Google Drive", "onedrive": "OneDrive", "dropbox": "Dropbox", "box": "Box",
                "pcloud": "pCloud", "webdav": "WebDAV", "sftp": "SFTP", "s3": "S3", "b2": "Backblaze B2",
-               "crypt": "Encrypted", "alias": "Alias", "memory": "Memory"}
+               "crypt": "Encrypted", "alias": "Alias", "memory": "Memory", "union": "Combined",
+               "chunker": "Split files", "compress": "Compressed"}
 TYPE_ICONS = {"drive": ("folder-gdrive", "google-drive"), "onedrive": ("folder-onedrive",),
               "dropbox": ("folder-dropbox",), "crypt": ("folder-locked", "document-encrypt"),
               "sftp": ("folder-remote", "network-server"), "webdav": ("folder-nextcloud", "folder-remote")}
@@ -261,6 +262,10 @@ class AccountCard(Card):
         mid.addWidget(self.usage)
         if rtype == "crypt":
             mid.addWidget(muted(f"Encrypted files are stored in {cfg.get('remote', '?')}"))
+        elif rtype == "union":
+            mid.addWidget(muted(f"Combines {cfg.get('upstreams', '?')}"))
+        elif rtype in ("chunker", "compress"):
+            mid.addWidget(muted(f"Stored in {cfg.get('remote', '?')}"))
         lay.addLayout(mid, 1)
         if shared_key:
             k = QPushButton(icon("dialog-password", "password-show-on"), "Use my own key")

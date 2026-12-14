@@ -41,6 +41,11 @@ class Pair:
     unselected: list[str] = field(default_factory=list)   # cloud folders left out of the sync
     keep_versions: bool = True        # keep replaced/deleted files in the archive
     gdocs: str = "skip"               # skip | office | pdf (export; "Mirror to computer" only)
+    max_size_mb: int = 0              # leave out files larger than this; 0 = no limit
+    max_age_days: int = 0             # leave out files not changed for this long; 0 = no limit
+    checksum: bool = False            # compare file contents (checksums), not only size and time
+    track_renames: bool = False       # move renamed files instead of uploading them again
+    shared_with_me: bool = False      # Drive: the cloud folder is in "Shared with me"
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     initialised: bool = False         # bisync needs one --resync run first
     last_run: float = 0.0
@@ -63,7 +68,8 @@ class Mount:
 class Share:
     """A cloud folder served on the local network."""
     remote: str
-    kind: str = "http"                # http | webdav | dlna
+    kind: str = "http"                # http | webdav | dlna | sftp | ftp | s3 | nfs | restic
+    writable: bool = False            # other devices may change files
     port: int = 8080
     user: str = ""
     password: str = ""
@@ -81,6 +87,21 @@ class Settings:
     paused: bool = False
     check_updates: bool = True
     keep_days: int = 30               # how long archived files are kept; 0 = forever
+    drive_chunk_mb: int = 8           # Google Drive upload chunk size (rclone's default is 8M)
+    drive_ack_abuse: bool = False     # download files Google has flagged as malware or spam
+
+
+DRIVE_CHUNKS_MB = (8, 16, 32, 64, 128, 256)     # rclone needs a power of two
+
+
+def rclone_env(s: Settings) -> dict[str, str]:
+    """Settings rclone only reads when it starts, as RCLONE_* environment variables."""
+    env = {}
+    if s.drive_chunk_mb in DRIVE_CHUNKS_MB and s.drive_chunk_mb != 8:
+        env["RCLONE_DRIVE_CHUNK_SIZE"] = f"{s.drive_chunk_mb}M"
+    if s.drive_ack_abuse:
+        env["RCLONE_DRIVE_ACKNOWLEDGE_ABUSE"] = "true"
+    return env
 
 
 class Store:

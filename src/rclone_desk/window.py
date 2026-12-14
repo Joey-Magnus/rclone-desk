@@ -7,20 +7,21 @@ import time
 
 from PyQt6.QtCore import QSize, Qt, QTimer, QUrl
 from PyQt6.QtGui import QAction, QCloseEvent, QDesktopServices, QIcon
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QFormLayout, QHBoxLayout, QHeaderView,
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
                              QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
                              QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter,
                              QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem,
                              QToolButton, QVBoxLayout, QWidget)
 
-from . import paths, serve
-from .accounts import ClientIdDialog, CryptDialog, FormAccountDialog, OAuthAccountDialog, ProviderPicker
+from . import paths, serve, vault
+from .accounts import (ClientIdDialog, CryptDialog, FormAccountDialog, OAuthAccountDialog, ProviderPicker,
+                       UnionDialog, WrapDialog)
 from .browser import FileBrowser
 from .dialogs import ConnectDriveDialog, MountDialog, PairDialog
 from .engine import Event, SyncEngine
 from .rc import RcClient
-from .store import Store
-from .tools import ArchiveDialog, DedupeDialog, VerifyDialog
+from .store import DRIVE_CHUNKS_MB, Store, rclone_env
+from .tools import AnalyzerDialog, ArchiveDialog, DedupeDialog, TransferDialog, VerifyDialog
 from .updater import Updater, installed_version, vtuple
 from .widgets import (AMBER, BLUE, GREEN, RED, AccountCard, Badge, Card, EmptyState, PairCard,
                       heading, human_bytes, icon, muted, stylesheet)
@@ -355,7 +356,7 @@ class MainWindow(QMainWindow):
             self.engine.remote_types = dict(self.remotes)
             self._rebuild_accounts()
             self._rebuild_pairs()
-            self.browser.set_accounts(sorted(self.remotes))
+            self.browser.set_accounts(self.remotes)
             if then:
                 then()
 
@@ -391,6 +392,10 @@ class MainWindow(QMainWindow):
             return self.connect_drive()
         if kind == "crypt":
             d = CryptDialog(self.rc, self.remotes, self)
+        elif kind == "union":
+            d = UnionDialog(self.rc, self.remotes, self)
+        elif kind == "wrap":
+            d = WrapDialog(self.rc, key, self.remotes, self)
         elif kind == "oauth":
             d = OAuthAccountDialog(self.rc, key, label, set(self.remotes), self)
         else:
@@ -437,11 +442,25 @@ class MainWindow(QMainWindow):
     # ---- files ---------------------------------------------------------------
     def _build_files_page(self):
         p = Page("Files", "Browse an account without syncing it: upload, download, rename, delete, share a link.")
+        p.add_action("What uses space…", ("view-statistics", "office-chart-pie", "drive-harddisk"), self.analyze)
+        p.add_action("Copy between accounts…", ("folder-copy", "edit-copy", "folder-sync"), self.transfer)
         self.browser = FileBrowser(self.rc)
         self.browser.notify.connect(self._toast)
         p.stack.addWidget(self.browser)
         p.stack.setCurrentWidget(self.browser)
         self.pages.addWidget(p)
+
+    def analyze(self):
+        acct = self.browser.account.currentData()
+        if not acct:
+            return self.add_account()
+        AnalyzerDialog(self.rc, acct, self.browser.path if self.browser.mode() == "" else "", self).exec()
+
+    def transfer(self):
+        if not self.remotes:
+            return self.add_account()
+        TransferDialog(self.rc, self.remotes, self.browser.account.currentData() or "", self).exec()
+        self.browser.go(self.browser.path)
 
     # ---- network shares -------------------------------------------------------
     def _build_shares_page(self):
@@ -478,7 +497,10 @@ class MainWindow(QMainWindow):
             addr.setOpenExternalLinks(True)
             addr.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
             v.addWidget(addr)
-            v.addWidget(muted(("Password protected" if sh.user else "No password: anyone on your network can read it")
+            rw = serve.writable(sh)
+            v.addWidget(muted(("Password protected" if sh.user else
+                               f"No password: anyone on your network can {'change' if rw else 'read'} it")
+                              + (" · other devices can change files" if rw else " · read-only")
                               + (" · starts with Rclone Desk" if sh.auto else "")))
             lay.addLayout(v, 1)
             tb = QPushButton(icon("media-playback-stop" if on else "media-playback-start"), "Stop" if on else "Start")
@@ -736,10 +758,43 @@ class MainWindow(QMainWindow):
         self.cb_updates = QCheckBox("Check for new versions of Rclone Desk when it starts")
         self.cb_updates.setChecked(s.check_updates)
         f.addRow(self.cb_updates)
+        self.chunk = QComboBox()
+        for mb in DRIVE_CHUNKS_MB:
+            self.chunk.addItem(f"{mb} MB" + (" (normal)" if mb == 8 else ""), mb)
+        self.chunk.setCurrentIndex(max(0, self.chunk.findData(s.drive_chunk_mb)))
+        self.chunk.setToolTip("Bigger pieces upload large files faster on a fast connection. Each file being "
+                              "uploaded keeps one piece in memory, so 64 MB with 4 files at a time uses 256 MB.")
+        f.addRow("Google Drive upload piece size", self.chunk)
+        self.cb_abuse = QCheckBox("Let me download files Google has flagged as malware or spam")
+        self.cb_abuse.setToolTip("Google refuses to hand over files it has flagged unless you confirm you accept "
+                                 "the risk. Only your own files can be downloaded this way.")
+        self.cb_abuse.setChecked(s.drive_ack_abuse)
+        f.addRow(self.cb_abuse)
+        f.addRow(muted("The two Google Drive settings apply after Rclone Desk restarts."))
         save = QPushButton(icon("document-save"), "Apply")
         save.clicked.connect(self._save_settings)
         f.addRow(save)
         p.add_card(c)
+        lock = Card()
+        ll = QHBoxLayout(lock)
+        ll.setContentsMargins(20, 16, 20, 16)
+        lv = QVBoxLayout()
+        lv.addWidget(heading("Password for saved accounts", 1.1))
+        self.cfg_path = vault.config_path(self.rc.binary)
+        locked = vault.is_encrypted(self.cfg_path)
+        lv.addWidget(muted(
+            ("The file holding your account sign-ins is encrypted. " + (
+                "The keyring unlocks it when Rclone Desk starts." if vault.keyring_get()
+                else "The password is asked each time Rclone Desk starts."))
+            if locked else
+            "The file holding your account sign-ins is not encrypted. Anyone who can read your home folder, or "
+            "a backup of it, could use your cloud accounts."))
+        ll.addLayout(lv, 1)
+        lb = QPushButton(icon("dialog-password", "object-locked"),
+                         "Remove password…" if locked else "Set a password…")
+        lb.clicked.connect(self.unprotect_config if locked else self.protect_config)
+        ll.addWidget(lb)
+        p.add_card(lock)
         about = Card()
         al = QVBoxLayout(about)
         al.setContentsMargins(20, 16, 20, 16)
@@ -779,8 +834,72 @@ class MainWindow(QMainWindow):
         s.transfers = self.transfers.value()
         s.keep_days = self.keep_days.value()
         s.check_updates = self.cb_updates.isChecked()
+        s.drive_chunk_mb = self.chunk.currentData()
+        s.drive_ack_abuse = self.cb_abuse.isChecked()
         self.store.save()
         self.apply_rclone_settings(announce=True)
+        if rclone_env(s) != self.rc.extra_env:
+            log.info("Drive settings changed to %s (running with %s); restart needed", rclone_env(s), self.rc.extra_env)
+            if QMessageBox.question(self, "Restart needed",
+                                    "The Google Drive settings apply after a restart. Restart Rclone Desk now?\n\n"
+                                    "Open drives and network shares close for a moment."
+                                    ) == QMessageBox.StandardButton.Yes:
+                self._restart()
+
+    # ---- password for the saved accounts ---------------------------------------
+    def _idle_or_explain(self) -> bool:
+        if self.engine.running or self.engine.queue or self.browser.jobs:
+            QMessageBox.information(self, "Busy", "Wait for the running syncs and transfers to finish first.")
+            return False
+        return True
+
+    def protect_config(self):
+        if not self._idle_or_explain():
+            return
+        d = vault.SetPasswordDialog(self)
+        if not d.exec():
+            return
+        # rclone must not be running: it would write the file back unencrypted
+        log.info("stopping rclone to encrypt %s", self.cfg_path)
+        self.rc.stop()
+        err = vault.set_password(self.rc.binary, self.cfg_path, d.password())
+        if err:
+            QMessageBox.critical(self, "Password not set",
+                                 f"rclone could not encrypt the file, so nothing was changed:\n\n{err}")
+        elif d.remember.isChecked() and not vault.keyring_set(d.password()):
+            QMessageBox.warning(self, "Keyring", "The file is encrypted, but the keyring did not save the password. "
+                                                 "You will be asked for it when Rclone Desk starts.")
+        elif not d.remember.isChecked():
+            vault.keyring_clear()
+        self._restart()
+
+    def unprotect_config(self):
+        if not self._idle_or_explain():
+            return
+        pw, ok = QInputDialog.getText(self, "Remove password", "Type the current password to stop encrypting the "
+                                                               "file that holds your account sign-ins:",
+                                      QLineEdit.EchoMode.Password)
+        if not ok:
+            return
+        if not vault.check(self.rc.binary, pw):
+            QMessageBox.warning(self, "Remove password", "That is not the current password.")
+            return
+        log.info("stopping rclone to decrypt %s", self.cfg_path)
+        self.rc.stop()
+        err = vault.remove_password(self.rc.binary, self.cfg_path, pw)
+        if err:
+            QMessageBox.critical(self, "Password not removed", f"rclone could not decrypt the file:\n\n{err}")
+        else:
+            vault.keyring_clear()
+        self._restart()
+
+    def _restart(self):
+        """Quit and start again (app.main re-executes itself)."""
+        log.info("restart requested")
+        self.restart_requested = True
+        self.quitting = True
+        self.tray.hide()
+        QApplication.quit()
 
     def apply_rclone_settings(self, announce=False):
         s = self.store.settings
@@ -824,10 +943,7 @@ class MainWindow(QMainWindow):
             self.banner.show()
             return
         log.info("version %s is installed (running %s): restarting", disk, paths.VERSION)
-        self.restart_requested = True
-        self.quitting = True
-        self.tray.hide()
-        QApplication.quit()
+        self._restart()
 
     # ---- status / tray -------------------------------------------------------
     def _build_tray(self):
