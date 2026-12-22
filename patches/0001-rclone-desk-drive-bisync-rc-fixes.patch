@@ -1,4 +1,4 @@
-From d7d38496c6510c08cc6b9c03234c2995cfa5d425 Mon Sep 17 00:00:00 2001
+From ffa88ad06edea1165dead4e54fa352cf3ed3d830 Mon Sep 17 00:00:00 2001
 From: Joey Magnus <22943903+Joey-Magnus@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 08:50:42 -0500
 Subject: [PATCH] rclone-desk: Drive, bisync and rc fixes used by Rclone Desk
@@ -53,10 +53,10 @@ Includes saurabhbhoir456's 3471882 (PR #10563, reject malformed Range headers) a
  create mode 100644 fs/log/rclog_test.go
 
 diff --git a/backend/drive/drive.go b/backend/drive/drive.go
-index 34305b0..a132560 100644
+index c01910d..faedb47 100644
 --- a/backend/drive/drive.go
 +++ b/backend/drive/drive.go
-@@ -968,6 +968,10 @@ func (f *Fs) shouldRetry(ctx context.Context, err error) (bool, error) {
+@@ -971,6 +971,10 @@ func (f *Fs) shouldRetry(ctx context.Context, err error) (bool, error) {
  			} else if f.opt.StopOnUploadLimit && (reason == "quotaExceeded" || reason == "storageQuotaExceeded") {
  				fs.Errorf(f, "Received upload limit error: %v", err)
  				return false, fserrors.FatalError(err)
@@ -67,7 +67,7 @@ index 34305b0..a132560 100644
  			} else if f.opt.StopOnUploadLimit && reason == "teamDriveFileLimitExceeded" {
  				fs.Errorf(f, "Received Shared Drive file limit error: %v", err)
  				return false, fserrors.FatalError(err)
-@@ -3329,7 +3333,9 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
+@@ -3332,7 +3336,9 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
  			return f.shouldRetry(ctx, err)
  		})
  		if err != nil {
@@ -78,7 +78,7 @@ index 34305b0..a132560 100644
  		}
  
  		type entryType struct {
-@@ -3386,7 +3392,7 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
+@@ -3389,7 +3395,7 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
  		case changeList.NextPageToken != "":
  			pageToken = changeList.NextPageToken
  		default:
@@ -1643,10 +1643,10 @@ index d9179b5..977242c 100644
 +	assert.Contains(t, b[1], "two")
 +}
 diff --git a/fs/rc/jobs/job.go b/fs/rc/jobs/job.go
-index 5d6e11b..821d962 100644
+index 7c38c57..8943097 100644
 --- a/fs/rc/jobs/job.go
 +++ b/fs/rc/jobs/job.go
-@@ -387,6 +387,15 @@ func rcJobStatus(ctx context.Context, in rc.Params) (out rc.Params, err error) {
+@@ -410,6 +410,15 @@ func rcJobStatus(ctx context.Context, in rc.Params) (out rc.Params, err error) {
  	if err != nil {
  		return nil, fmt.Errorf("reshape failed in job status: %w", err)
  	}
@@ -1663,10 +1663,10 @@ index 5d6e11b..821d962 100644
  }
  
 diff --git a/fs/rc/jobs/job_test.go b/fs/rc/jobs/job_test.go
-index 60c5047..aa78ffc 100644
+index 6df02a1..6b75077 100644
 --- a/fs/rc/jobs/job_test.go
 +++ b/fs/rc/jobs/job_test.go
-@@ -572,6 +572,9 @@ func TestRcJobStatus(t *testing.T) {
+@@ -574,6 +574,9 @@ func TestRcJobStatus(t *testing.T) {
  	assert.Equal(t, "", out["error"])
  	assert.Equal(t, false, out["finished"])
  	assert.Equal(t, false, out["success"])
@@ -1676,7 +1676,7 @@ index 60c5047..aa78ffc 100644
  
  	in = rc.Params{"jobid": 123123123}
  	_, err = call.Fn(context.Background(), in)
-@@ -584,6 +587,24 @@ func TestRcJobStatus(t *testing.T) {
+@@ -586,6 +589,24 @@ func TestRcJobStatus(t *testing.T) {
  	assert.Contains(t, err.Error(), "Didn't find key")
  }
  

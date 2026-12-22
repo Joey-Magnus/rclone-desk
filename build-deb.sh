@@ -15,7 +15,7 @@ STAGE=$BUILD/stage
 mkdir -p "$BUILD"
 
 # rclone upstream commit the patches were made against
-RCLONE_COMMIT=2884f218a14ffca51dee2b29eca395b1e4c0d020
+RCLONE_COMMIT=8c7410122f23cd2f6e4681e5b5a3891a264b9b0a
 
 fetch_upstream() {
   echo ">> fetching rclone $RCLONE_COMMIT and applying patches/"
